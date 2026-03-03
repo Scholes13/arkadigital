@@ -12,6 +12,7 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 
 from shared.db.base import Base
+import apps.api.src.models  # noqa: F401 — ensure models registered with Base
 from shared.config import settings
 
 # this is the Alembic Config object
