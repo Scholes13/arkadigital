@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
 from fastapi import WebSocket
 
 from apps.api.src.websocket.events import VALID_CHANNELS
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
@@ -88,7 +91,8 @@ class ConnectionManager:
             try:
                 await ws.send_json(message)
                 sent += 1
-            except Exception:
+            except Exception as exc:
+                logger.warning("Failed to send to %s: %s", conn_id, exc)
                 dead.append(conn_id)
 
         # Clean up dead connections
@@ -118,11 +122,5 @@ class ConnectionManager:
                 "type": "error",
                 "message": f"Invalid channel: {channel}",
             }
-
-        if msg_type == "broadcast":
-            channel = message.get("channel", "")
-            data = message.get("data", {})
-            count = await self.broadcast(channel, data)
-            return {"type": "broadcast_sent", "channel": channel, "count": count}
 
         return {"type": "error", "message": f"Unknown message type: {msg_type}"}

@@ -1,8 +1,12 @@
+import logging
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from apps.api.src.routers import accounts, analytics, jobs, niches, settings_router, videogen
 from apps.api.src.websocket.manager import ConnectionManager
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Arka API", version="0.1.0")
 
@@ -33,6 +37,10 @@ async def websocket_endpoint(websocket: WebSocket):
             response = await ws_manager.handle_message(conn_id, message)
             await websocket.send_json(response)
     except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.error("WebSocket error for %s: %s", conn_id, exc)
+    finally:
         ws_manager.disconnect(conn_id)
 
 

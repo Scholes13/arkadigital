@@ -1,9 +1,11 @@
 """Tests for WebSocket manager with channel-based pub/sub."""
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
-from apps.api.src.main import app
+from apps.api.src.main import app, ws_manager
 from apps.api.src.websocket.manager import ConnectionManager
 from apps.api.src.websocket.events import (
     VALID_CHANNELS,
@@ -116,44 +118,51 @@ class TestWebSocketEndpoint:
             assert resp2["type"] == "subscribed"
             assert resp2["channel"] == "alerts"
 
-    def test_broadcast_to_subscribers(self):
-        """Test that broadcast sends messages to subscribed clients."""
+    def test_broadcast_to_subscriber(self):
+        """Test that server-side broadcast reaches subscribed clients."""
         client = TestClient(app)
         with client.websocket_connect("/ws") as ws:
             ws.send_json({"type": "subscribe", "channel": "jobs"})
             ws.receive_json()  # consume subscribed ack
 
-            # Trigger a broadcast via the internal API
-            ws.send_json({
-                "type": "broadcast",
-                "channel": "jobs",
-                "data": {"job_id": "j1", "status": "done"},
-            })
+            # Server-side broadcast via manager
+            loop = asyncio.new_event_loop()
+            count = loop.run_until_complete(
+                ws_manager.broadcast("jobs", {"job_id": "j1", "status": "done"})
+            )
+            assert count == 1
+
             resp = ws.receive_json()
+            assert resp["type"] == "event"
             assert resp["channel"] == "jobs"
             assert resp["data"]["job_id"] == "j1"
 
     def test_broadcast_not_received_if_unsubscribed(self):
-        """After unsubscribing, broadcasts should not be received."""
+        """After unsubscribing, server-side broadcasts should not arrive."""
         client = TestClient(app)
         with client.websocket_connect("/ws") as ws:
-            # Subscribe then unsubscribe
             ws.send_json({"type": "subscribe", "channel": "credits"})
             ws.receive_json()
             ws.send_json({"type": "unsubscribe", "channel": "credits"})
             ws.receive_json()
 
-            # Send a broadcast - we should get an error or no message for credits
+            loop = asyncio.new_event_loop()
+            count = loop.run_until_complete(
+                ws_manager.broadcast("credits", {"balance": 0})
+            )
+            assert count == 0
+
+    def test_client_cannot_broadcast(self):
+        """Clients should not be able to trigger broadcasts."""
+        client = TestClient(app)
+        with client.websocket_connect("/ws") as ws:
             ws.send_json({
                 "type": "broadcast",
-                "channel": "credits",
-                "data": {"balance": 0},
+                "channel": "jobs",
+                "data": {"job_id": "j1"},
             })
             resp = ws.receive_json()
-            # The broadcast response should indicate it was sent, but since
-            # we're unsubscribed we shouldn't receive a channel message.
-            # Implementation detail: the broadcast ack confirms sending.
-            assert resp["type"] == "broadcast_sent"
+            assert resp["type"] == "error"
 
     def test_unknown_message_type(self):
         client = TestClient(app)
