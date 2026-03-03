@@ -1,9 +1,12 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from apps.api.src.routers import accounts, analytics, jobs, niches, settings_router, videogen
+from apps.api.src.websocket.manager import ConnectionManager
 
 app = FastAPI(title="Arka API", version="0.1.0")
+
+ws_manager = ConnectionManager()
 
 app.add_middleware(
     CORSMiddleware,
@@ -19,6 +22,18 @@ app.include_router(jobs.router, prefix="/api/v1/jobs", tags=["jobs"])
 app.include_router(videogen.router, prefix="/api/v1/videogen", tags=["videogen"])
 app.include_router(analytics.router, prefix="/api/v1/analytics", tags=["analytics"])
 app.include_router(settings_router.router, prefix="/api/v1/settings", tags=["settings"])
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    conn_id = await ws_manager.connect(websocket)
+    try:
+        while True:
+            message = await websocket.receive_json()
+            response = await ws_manager.handle_message(conn_id, message)
+            await websocket.send_json(response)
+    except WebSocketDisconnect:
+        ws_manager.disconnect(conn_id)
 
 
 @app.get("/health")
