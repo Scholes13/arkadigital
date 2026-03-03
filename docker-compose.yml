@@ -1,0 +1,98 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: arka
+      POSTGRES_USER: arka
+      POSTGRES_PASSWORD: arka
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    ports:
+      - "8000:8000"
+    env_file: .env
+    depends_on:
+      - postgres
+      - redis
+      - minio
+    volumes:
+      - ./apps/api/src:/app/apps/api/src
+      - ./core:/app/core
+      - ./shared:/app/shared
+
+  worker-clip:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: celery -A core.workers.celery_app worker -Q clip -l info
+    env_file: .env
+    depends_on:
+      - redis
+      - postgres
+      - minio
+
+  worker-video:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: celery -A core.workers.celery_app worker -Q videogen -l info
+    env_file: .env
+    depends_on:
+      - redis
+      - postgres
+
+  worker-publish:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: celery -A core.workers.celery_app worker -Q publish -l info
+    env_file: .env
+    depends_on:
+      - redis
+      - postgres
+
+  worker-analytics:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: celery -A core.workers.celery_app worker -Q analytics -l info
+    env_file: .env
+    depends_on:
+      - redis
+      - postgres
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: celery -A core.workers.celery_app beat -l info
+    env_file: .env
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
+  minio_data:
