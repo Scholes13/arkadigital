@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .enums import JobStatus, JobType
 
@@ -32,7 +32,7 @@ class JobResponse(BaseModel):
     account_id: int | None
     source_url: str | None
     output_path: str | None
-    metadata_: dict | None
+    metadata: dict | None = Field(default=None, validation_alias="metadata_")
     error_message: str | None
     created_at: datetime | None
     updated_at: datetime | None
