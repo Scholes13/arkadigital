@@ -1,0 +1,7 @@
+{
+  "name": "Arka Dashboard",
+  "short_name": "Arka",
+  "icons": [],
+  "start_url": "/",
+  "display": "standalone"
+}

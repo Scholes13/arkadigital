@@ -1,0 +1,15 @@
+.venv
+__pycache__
+*.pyc
+.git
+.gitignore
+node_modules
+.next
+*.md
+tests/
+docs/
+nul
+.env.example
+Makefile
+apps/dashboard/node_modules
+apps/dashboard/.next
