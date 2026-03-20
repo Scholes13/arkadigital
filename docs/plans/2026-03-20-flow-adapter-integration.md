@@ -10,6 +10,35 @@
 
 **Key Decision:** Flow adalah satu-satunya generator yang sesuai ekspektasi. Provider lain (Sora, Kling, Runway, Fal, PiAPI, WaveSpeed, Hailuo) tetap ada di codebase tapi tidak dipakai. Router di-simplify untuk selalu route ke Flow.
 
+## CRITICAL: Flow UI Automation Notes
+
+**Mode Selection:** Flow defaults ke IMAGE mode saat create project baru (`PINHOLE_PROMPT_BOX_MODE: "TEXT_TO_IMAGE"`). Script HARUS switch ke Video mode sebelum generate. UI combobox text: `"Videocrop_16_9x1"`.
+
+**Generate Endpoints (per mode):**
+- Text-to-video: `POST /v1/video:batchAsyncGenerateVideoText`
+- Start image only: `POST /v1/video:batchAsyncGenerateVideoStartImage`
+- Start+end image: `POST /v1/video:batchAsyncGenerateVideoStartAndEndImage`
+- Upsample 1080p: `POST /v1/video:batchAsyncGenerateVideoUpsampleVideo`
+
+**reCAPTCHA:** All generate endpoints require enterprise reCAPTCHA token. Cannot be generated programmatically — must use CDP UI automation (fill prompt + click Buat) so frontend handles reCAPTCHA natively.
+
+**Persistent CDP Connection:** FlowAdapter MUST maintain persistent connection to an open Flow tab. The grecaptcha.enterprise script is loaded by the Flow frontend and only available on the active page.
+
+**UI Automation Flow (correct order):**
+1. Navigate to project page
+2. Switch mode combobox to "Video" (default is Image!)
+3. Set aspect ratio if needed
+4. Upload start image if I2V mode (via file input)
+5. Fill prompt in `[role="textbox"]` using `type()` not `fill()`
+6. Click Buat button
+7. Intercept `batchAsyncGenerateVideo*` response from network
+8. Poll status via direct HTTP (`batchCheckAsyncVideoGenerationStatus`)
+9. Download via CDP new tab redirect (`media.getMediaUrlRedirect`)
+
+**Status Field:** `mediaMetadata.mediaStatus.mediaGenerationStatus` = `MEDIA_GENERATION_STATUS_SUCCESSFUL`
+
+**Capture data:** `flow_api_capture_full.json` contains complete flow.
+
 ---
 
 ## Task 1: Create FlowAdapter
