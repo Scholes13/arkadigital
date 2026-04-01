@@ -46,3 +46,11 @@ cliproxy/
 *_capture*.json
 tmp_sora_*.json
 kling_storage_state*.json
+*_storage_state*.json
+*_session*.json
+*_cookies*.json
+*_oauth*.json
+*_token*.json
+*_account*.json
+accounts.local.json
+accounts.private.json
