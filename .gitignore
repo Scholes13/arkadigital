@@ -28,3 +28,21 @@ media/
 # OS
 .DS_Store
 Thumbs.db
+nul
+
+# Local git worktrees
+.worktrees/
+
+# Generated outputs
+outputs/
+
+# Temp/runtime artifacts
+tmp/
+
+# CLI Proxy (local tool config)
+cliproxy/
+
+# Debug/capture artifacts
+*_capture*.json
+tmp_sora_*.json
+kling_storage_state*.json

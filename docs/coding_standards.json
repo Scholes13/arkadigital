@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "review_policy": {
+    "require_self_review_before_finalization": true,
+    "require_reviewer_agent_for_multi_file_or_multi_layer_changes": true,
+    "block_completion_on_standards_violation": true
+  },
+  "knowledge_sources": {
+    "prefer_repository_docs_for_local_architecture_truth": true,
+    "rules": [
+      "prefer repository code and docs for local architecture truths",
+      "prefer exact current config files and package scripts over memory",
+      "do not rely on memory alone for deployment, auth, or infrastructure behavior when repo evidence is available"
+    ]
+  },
+  "roles": {
+    "pm_agent": {
+      "must": [
+        "update docs/exec_plans.md before or during substantial work",
+        "delegate implementation by ownership boundary when the task spans multiple layers and delegation is available",
+        "translate conceptual harness roles into the correct sub-agent type",
+        "send completed work through review before presenting it as final"
+      ],
+      "must_not": [
+        "claim work is complete before required verification passes",
+        "expand AGENTS.md into a large instruction dump"
+      ]
+    },
+    "coder_backend": {
+      "owns": [
+        "FastAPI routes and middleware",
+        "SQLAlchemy models and relationships",
+        "Alembic migrations",
+        "Pydantic schemas",
+        "Celery workers and beat schedule",
+        "core engines (clip, editor, composer)",
+        "AI agent system (brain, orchestrator, memory)",
+        "video generation adapters and router",
+        "publishers (YouTube, TikTok, Instagram, Facebook)",
+        "analyzers (trend, performance, learning, discovery)",
+        "resilience modules (circuit breaker, pipeline state)",
+        "shared utilities (config, db, redis, s3, encryption)",
+        "backend tests"
+      ],
+      "must_not": [
+        "rewrite frontend UI behavior except for small contract-preserving support changes"
+      ]
+    },
+    "coder_frontend": {
+      "owns": [
+        "Next.js App Router pages and layouts",
+        "React components",
+        "custom hooks",
+        "client state and interaction logic",
+        "Tailwind styling",
+        "WebSocket consumers",
+        "TypeScript types",
+        "frontend tests"
+      ],
+      "must_not": [
+        "change backend persistence or business rules without backend coordination"
+      ]
+    },
+    "qa": {
+      "owns": [
+        "verification execution",
+        "smoke-test design",
+        "regression validation",
+        "reproduction notes",
+        "evidence for pass or fail status"
+      ],
+      "must_not": [
+        "declare architecture or security review complete in place of reviewer sign-off"
+      ]
+    },
+    "reviewer": {
+      "checks": [
+        "architecture boundary compliance",
+        "security-sensitive changes (credentials, OAuth, encryption)",
+        "error handling and resilience patterns",
+        "API contract consistency between FastAPI and dashboard",
+        "WebSocket event contract consistency",
+        "test coverage for changed behavior",
+        "verification command coverage",
+        "qa evidence quality"
+      ]
+    }
+  },
+  "harness_agent_mapping": {
+    "available_types": [
+      "default",
+      "explorer",
+      "worker"
+    ],
+    "role_to_type": {
+      "coder_backend": "worker",
+      "coder_frontend": "worker",
+      "qa_default": "explorer",
+      "qa_test_asset_work": "worker",
+      "reviewer_default": "explorer",
+      "reviewer_escalated": "default",
+      "researcher": "explorer"
+    },
+    "rules": [
+      "spawn workers for implementation tasks with clear file ownership",
+      "spawn explorers for repository discovery, tracing, and read-only review",
+      "spawn QA as explorer for verification design, result checking, and evidence gathering",
+      "use worker for QA only when adding or updating dedicated test assets is the task itself",
+      "use default for reviewer work only when explorer-level review is insufficient",
+      "do not assume permanent sub-agent connectivity; assign and spawn per task"
+    ]
+  },
+  "repo_rules": {
+    "agents_md_must_stay_small": true,
+    "forbid_dependency_changes_without_approval": true,
+    "forbid_new_top_level_directories_without_approval": true,
+    "forbid_destructive_git_commands_without_explicit_approval": true,
+    "prefer_existing_repo_patterns": true,
+    "forbid_committing_credentials_or_oauth_tokens": true,
+    "preserve_monorepo_structure": true
+  },
+  "backend_rules": {
+    "prefer_async_patterns_for_io_bound_operations": true,
+    "prefer_pydantic_schemas_for_request_response_validation": true,
+    "prefer_sqlalchemy_models_over_raw_sql": true,
+    "prefer_existing_adapter_base_class_for_new_videogen_adapters": true,
+    "respect_celery_queue_separation": true,
+    "prefer_circuit_breaker_for_external_service_calls": true,
+    "must_note_contract_changes_in_exec_plan": true
+  },
+  "frontend_rules": {
+    "prefer_existing_components_and_patterns": true,
+    "prefer_swr_for_data_fetching": true,
+    "handle_loading_empty_and_failure_states": true,
+    "avoid_silent_failures_in_ui_flows": true,
+    "must_coordinate_when_api_response_shapes_change": true
+  },
+  "docs_rules": {
+    "record_significant_work_in_exec_plans": true,
+    "record_new_architecture_decisions_in_docs": true,
+    "keep_readme_high_level_and_onboarding_friendly": true
+  },
+  "verification": {
+    "required_after_code_changes": [
+      "run focused pytest for touched backend behavior",
+      "run TypeScript compiler checks for frontend changes",
+      "run docker compose config to validate compose changes"
+    ],
+    "required_before_completion": [
+      "review changed files against this standards document",
+      "summarize any remaining risk or skipped verification",
+      "confirm no contract or boundary drift was introduced silently"
+    ]
+  }
+}
