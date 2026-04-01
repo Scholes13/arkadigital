@@ -14,6 +14,7 @@
 
 ## Harness Assignment Rules
 - Conceptual roles are mapped onto harness sub-agent types when work starts; they are not permanently connected agents.
+- 9Router combo choice is tracked separately from harness sub-agent type so routing can change without changing role ownership.
 - Default mapping:
   - `@coder_backend` => `worker`
   - `@coder_frontend` => `worker`
@@ -22,6 +23,10 @@
   - `@reviewer` => `explorer`
   - escalated `@reviewer` => `default`
   - repository discovery or impact analysis => `explorer`
+- Preferred 9Router combos:
+  - implementation executors => `Coder`
+  - debugger, long-reasoning, and review lanes => `Debugger`
+  - repository discovery and read-only verification lanes => `Exploler`
 - The `PM Agent` should spawn agents per task, define ownership clearly, and close them after completion.
 - Use parallel workers only when their write scopes are meaningfully separate.
 

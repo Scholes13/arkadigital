@@ -26,13 +26,13 @@ Start here, then follow the referenced files instead of adding large monolithic 
   Owns systematic bug investigation, root cause analysis, and targeted fixes.
 
 ## Harness Mapping
-- `@coder_backend` => spawn `coder-backend` subagent (9router/ag/claude-sonnet-4-6)
-- `@coder_frontend` => spawn `coder-frontend` subagent (9router/ag/claude-sonnet-4-6)
-- `@qa` => spawn `qa` subagent (9router/ag/gemini-3-flash)
-- `@reviewer` => spawn `reviewer` subagent (9router/ag/claude-opus-4-6-thinking)
-- `@debugger` => spawn `debugger` subagent (9router/ag/claude-opus-4-6-thinking)
-- repository exploration, impact analysis, and tracing => spawn `explore` (9router/ag/gemini-3.1-pro-high)
-- planning and analysis => switch to `plan` (9router/ag/gemini-3.1-pro-high)
+- `@coder_backend` => spawn `coder-backend` subagent via 9Router combo `Coder`
+- `@coder_frontend` => spawn `coder-frontend` subagent via 9Router combo `Coder`
+- `@qa` => spawn `qa` subagent via 9Router combo `Exploler` for verification and evidence gathering; use `Coder` only when the task is to add or update dedicated test assets
+- `@reviewer` => spawn `reviewer` subagent via 9Router combo `Debugger`
+- `@debugger` => spawn `debugger` subagent via 9Router combo `Debugger`
+- repository exploration, impact analysis, and tracing => spawn `explore` via 9Router combo `Exploler`
+- planning and analysis => switch to `plan` via 9Router combo `Debugger`
 
 ## MCP Servers (Global)
 - `context7` — up-to-date library/framework docs (available to all agents)

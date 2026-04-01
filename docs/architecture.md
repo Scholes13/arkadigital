@@ -34,6 +34,7 @@ This repository uses a Harness Engineering structure so product direction can st
 ## Harness Agent Mapping
 - The harness exposes reusable sub-agent types, not permanent named teammates.
 - Role names such as `@coder_backend`, `@coder_frontend`, and `@reviewer` are operating roles assigned by the `PM Agent`.
+- 9Router combo selection is a separate routing concern from harness sub-agent type selection.
 - Concrete mapping:
   - `@coder_backend` => `worker`
   - `@coder_frontend` => `worker`
@@ -42,6 +43,10 @@ This repository uses a Harness Engineering structure so product direction can st
   - `@reviewer` => `explorer` for read-only review and standards validation
   - `@reviewer` => `default` when review requires broader reasoning or adjudication
   - repository discovery, tracing, and impact analysis => `explorer`
+- Preferred 9Router combos:
+  - implementation executors => `Coder`
+  - debugger, long-reasoning, and review lanes => `Debugger`
+  - repository discovery and read-only verification lanes => `Exploler`
 - Sub-agents are spawned on demand, scoped to a task, and closed after the task is complete.
 
 ## Workflow
