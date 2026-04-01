@@ -233,6 +233,23 @@ class TestAnalyticsWorker:
     async def test_heartbeat_default(self):
         result = await run_heartbeat()
         assert result.success
+        assert "items_checked" in result.data
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_default_uses_runtime_bootstrap(self, monkeypatch):
+        async def fake_runtime():
+            return {"items_checked": 9, "actions_taken": 2, "ok": 7}
+
+        monkeypatch.setattr(
+            "core.workers.analytics_worker._run_bootstrapped_heartbeat",
+            fake_runtime,
+        )
+
+        result = await run_heartbeat()
+
+        assert result.success
+        assert result.data["items_checked"] == 9
+        assert result.data["actions_taken"] == 2
 
     @pytest.mark.asyncio
     async def test_analyze_trends_success(self):
@@ -259,6 +276,22 @@ class TestAnalyticsWorker:
         result = await scrape_performance(scrape_fn=mock_scrape)
         assert result.success
         assert result.data["posts_scraped"] == 42
+
+    @pytest.mark.asyncio
+    async def test_scrape_performance_default_includes_synced_niches(self, monkeypatch):
+        async def fake_runtime():
+            return {"posts_scraped": 3, "synced_niches": ["gaming", "history"]}
+
+        monkeypatch.setattr(
+            "core.workers.analytics_worker._run_bootstrapped_performance_scrape",
+            fake_runtime,
+        )
+
+        result = await scrape_performance()
+
+        assert result.success
+        assert result.data["posts_scraped"] == 3
+        assert result.data["synced_niches"] == ["gaming", "history"]
 
     @pytest.mark.asyncio
     async def test_prune_success(self):

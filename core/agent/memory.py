@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,6 +73,8 @@ class MemoryManager:
         db_session_factory: Any | None = None,
         context_window_tokens: int = 8000,
         agent_id: str = "default",
+        max_long_term_entries: int = 10_000,
+        summarize_fn: Any | None = None,
     ) -> None:
         """
         Args:
@@ -80,20 +83,26 @@ class MemoryManager:
             context_window_tokens: Max token budget for context assembly.
                 Set to the model's *input* token limit for best results.
             agent_id: Unique identifier for this agent to isolate memory.
+            max_long_term_entries: Maximum entries in the in-memory long-term
+                cache.  When exceeded, least-recently-used entries are evicted
+                (they remain in PostgreSQL if persisted).
+            summarize_fn: Optional async callable for LLM-powered conversation
+                summarisation.  Signature: ``async (text: str) -> str``.
         """
         self._redis = redis_client
         self._db_session_factory = db_session_factory
         self._agent_id = agent_id
+        self._max_long_term = max_long_term_entries
         # In-memory stores (used when Redis/DB not available)
         self._short_term: dict[str, MemoryEntry] = {}
-        self._long_term: dict[str, MemoryEntry] = {}
+        self._long_term: OrderedDict[str, MemoryEntry] = OrderedDict()
         self._knowledge: dict[str, str] = {}
 
         # Context window & conversation history
         self._context_window = ContextWindowManager(
             max_tokens=context_window_tokens,
         )
-        self._conversation = ConversationHistory()
+        self._conversation = ConversationHistory(summarize_fn=summarize_fn)
 
     # -- properties ----------------------------------------------------------
 
@@ -234,6 +243,9 @@ class MemoryManager:
             await self._persist_to_db(scoped, value, context, metadata)
 
         self._long_term[scoped] = entry
+        # Move to end (most recently used) for LRU tracking
+        self._long_term.move_to_end(scoped)
+        self._evict_long_term_if_needed()
 
     async def retrieve(self, key: str, shared: bool = False) -> str | None:
         """Retrieve from long-term memory.
@@ -250,6 +262,7 @@ class MemoryManager:
         # Try in-memory long-term first (exact scope)
         entry = self._long_term.get(scoped)
         if entry:
+            self._long_term.move_to_end(scoped)  # LRU: mark as recently used
             return entry.value
 
         # If looking for agent-scoped key, also check shared scope
@@ -257,6 +270,7 @@ class MemoryManager:
             shared_key = self._scoped_key(key, shared=True)
             shared_entry = self._long_term.get(shared_key)
             if shared_entry:
+                self._long_term.move_to_end(shared_key)  # LRU: mark as recently used
                 return shared_entry.value
 
         # Try DB if available (exact scope first, then shared)
@@ -335,7 +349,102 @@ class MemoryManager:
                 continue
             if q in entry.key.lower() or q in entry.value.lower():
                 results.append(entry)
+        # Also search DB if available
+        if self._db_session_factory:
+            db_results = await self._search_from_db(query)
+            existing_keys = {e.key for e in results}
+            for entry in db_results:
+                if entry.key not in existing_keys and (
+                    entry.key.startswith(agent_prefix) or entry.key.startswith(shared_prefix)
+                ):
+                    results.append(entry)
+
         return results
+
+    async def semantic_search(
+        self,
+        query: str,
+        top_k: int = 5,
+        embed_fn: Any | None = None,
+    ) -> list[MemoryEntry]:
+        """Semantic similarity search across long-term memory.
+
+        Uses an embedding function to compute cosine similarity between
+        the query and stored memory entries.  Falls back to keyword
+        :meth:`search` when no embedding function is available or the
+        optional ``numpy`` dependency is missing.
+
+        Only searches this agent's scope and shared scope.
+
+        Args:
+            query: Natural language search query.
+            top_k: Maximum number of results to return.
+            embed_fn: Async callable that takes a list of strings and returns
+                a list of float vectors (embeddings).  Signature:
+                ``async (texts: list[str]) -> list[list[float]]``.
+                If ``None``, falls back to keyword search.
+
+        Returns:
+            List of MemoryEntry sorted by relevance (most similar first).
+        """
+        if embed_fn is None:
+            return await self.search(query)
+
+        agent_prefix = f"agent:{self._agent_id}:"
+        shared_prefix = "shared:"
+
+        # Collect entries in this agent's scope + shared scope
+        candidates: list[MemoryEntry] = [
+            e for e in self._long_term.values()
+            if e.key.startswith(agent_prefix) or e.key.startswith(shared_prefix)
+        ]
+
+        # Also include DB entries if available
+        if self._db_session_factory:
+            db_candidates = await self._search_from_db("")
+            existing_keys = {e.key for e in candidates}
+            for entry in db_candidates:
+                if entry.key not in existing_keys and (
+                    entry.key.startswith(agent_prefix) or entry.key.startswith(shared_prefix)
+                ):
+                    candidates.append(entry)
+
+        if not candidates:
+            return []
+
+        try:
+            import numpy as np  # type: ignore[import-untyped]
+
+            # Build texts for embedding: "key: value"
+            texts = [f"{e.key}: {e.value}" for e in candidates]
+            # Embed query + all candidate texts in one batch
+            all_texts = [query] + texts
+            embeddings = await embed_fn(all_texts)
+
+            query_vec = np.array(embeddings[0], dtype=np.float32)
+            candidate_vecs = np.array(embeddings[1:], dtype=np.float32)
+
+            # Cosine similarity
+            query_norm = np.linalg.norm(query_vec)
+            if query_norm == 0:
+                return await self.search(query)
+            candidate_norms = np.linalg.norm(candidate_vecs, axis=1)
+            # Avoid division by zero
+            candidate_norms = np.where(candidate_norms == 0, 1e-10, candidate_norms)
+            similarities = candidate_vecs @ query_vec / (candidate_norms * query_norm)
+
+            # Sort by similarity descending, take top_k
+            ranked_indices = np.argsort(-similarities)[:top_k]
+            return [candidates[int(i)] for i in ranked_indices if similarities[int(i)] > 0.0]
+
+        except ImportError:
+            logger.warning(
+                "numpy not available for semantic search — falling back to keyword search"
+            )
+            return await self.search(query)
+        except Exception as exc:
+            logger.warning("Semantic search failed: %s — falling back to keyword search", exc)
+            return await self.search(query)
 
     # -- knowledge base (static context) -------------------------------------
 
@@ -427,6 +536,42 @@ class MemoryManager:
             )
 
         # Add conversation history (LOW priority) — per-agent
+        # Add relevant persisted memory (task history, learned patterns) first
+        if self._db_session_factory:
+            # Search for task-relevant history
+            search_query = f"{task_type} {niche_id or ''}"
+            persisted_entries = await self._search_from_db(search_query)
+            
+            # Filter to agent + shared scope
+            agent_prefix = f"agent:{self._agent_id}:"
+            shared_prefix = "shared:"
+            persisted_entries = [
+                e for e in persisted_entries
+                if e.key.startswith(agent_prefix) or e.key.startswith(shared_prefix)
+            ]
+            
+            # Add learned patterns (MEDIUM priority, limit to 3)
+            learned_count = 0
+            for entry in persisted_entries:
+                if entry.context == "learned" and learned_count < 3:
+                    self._context_window.add(
+                        f"learned_{entry.key}",
+                        f"## Learned Pattern\n{entry.value}",
+                        ContextPriority.MEDIUM,
+                    )
+                    learned_count += 1
+            
+            # Add task history (LOW priority, limit to 5)
+            history_count = 0
+            for entry in persisted_entries:
+                if entry.context == "task_history" and history_count < 5:
+                    self._context_window.add(
+                        f"task_history_{entry.key}",
+                        f"## Previous Task\n{entry.value}",
+                        ContextPriority.LOW,
+                    )
+                    history_count += 1
+        
         conv_context = self._conversation.get_context_string()
         if conv_context:
             self._context_window.add(
@@ -436,6 +581,24 @@ class MemoryManager:
             )
 
         return self._context_window.assemble()
+
+    # -- LRU eviction --------------------------------------------------------
+
+    def _evict_long_term_if_needed(self) -> int:
+        """Evict least-recently-used entries from the in-memory long-term cache.
+
+        Only the in-memory cache is affected — persisted entries in
+        PostgreSQL are untouched and will be re-loaded on demand.
+
+        Returns the number of evicted entries.
+        """
+        evicted = 0
+        while len(self._long_term) > self._max_long_term:
+            # popitem(last=False) removes the oldest (least recently used)
+            evicted_key, _ = self._long_term.popitem(last=False)
+            evicted += 1
+            logger.debug("LRU evicted long-term memory key: %s", evicted_key)
+        return evicted
 
     # -- cleanup -------------------------------------------------------------
 
@@ -452,11 +615,15 @@ class MemoryManager:
             del self._short_term[k]
         return len(expired_keys)
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, Any]:
         """Get memory stats."""
         return {
             "short_term_count": len(self._short_term),
             "long_term_count": len(self._long_term),
+            "long_term_max": self._max_long_term,
+            "long_term_usage_pct": round(
+                len(self._long_term) / self._max_long_term * 100, 1
+            ) if self._max_long_term else 0,
             "knowledge_count": len(self._knowledge),
             "conversation_turns": self._conversation.turn_count,
         }
@@ -531,6 +698,8 @@ class MemoryManager:
                         value=row.value,
                         context=row.context or "",
                     )
+                    self._long_term.move_to_end(key)
+                    self._evict_long_term_if_needed()
                     return row.value
         except Exception as exc:
             logger.warning("Failed to load memory from DB: %s", exc)
@@ -573,10 +742,49 @@ class MemoryManager:
             logger.warning("Failed to list memory from DB: %s", exc)
         return []
 
+    async def _search_from_db(self, query: str) -> list[MemoryEntry]:
+        """Search memory entries from PostgreSQL by keyword.
+
+        Returns entries matching the query in key or value.
+        """
+        try:
+            from apps.api.src.models.agent_memory import AgentMemory
+            from sqlalchemy import select, or_
+
+            async with self._db_session_factory() as session:
+                q = query.lower()
+                pattern = f"%{q.replace('%', r'\\%').replace('_', r'\\_')}%"
+                # Search in key or value
+                stmt = select(AgentMemory)
+                if q:
+                    stmt = stmt.where(
+                        or_(
+                            AgentMemory.key.ilike(pattern, escape="\\"),
+                            AgentMemory.value.ilike(pattern, escape="\\"),
+                        )
+                    )
+                result = await session.execute(stmt)
+                rows = result.scalars().all()
+                return [
+                    MemoryEntry(
+                        key=row.key,
+                        value=row.value,
+                        context=row.context or "",
+                    )
+                    for row in rows
+                ]
+        except Exception as exc:
+            logger.warning("Failed to search memory from DB: %s", exc)
+        return []
     # -- factory -------------------------------------------------------------
 
     @classmethod
-    def create_production(cls, agent_id: str = "default") -> "MemoryManager":
+    def create_production(
+        cls,
+        agent_id: str = "default",
+        summarize_fn: Any | None = None,
+        max_long_term_entries: int = 10_000,
+    ) -> "MemoryManager":
         """Create a MemoryManager wired to real Redis + PostgreSQL.
 
         Imports ``shared.redis_client`` and ``shared.db.session`` at call
@@ -584,6 +792,10 @@ class MemoryManager:
 
         Args:
             agent_id: Unique identifier for this agent to isolate memory.
+            summarize_fn: Optional async callable for LLM-powered conversation
+                summarisation.  Signature: ``async (text: str) -> str``.
+            max_long_term_entries: Maximum in-memory long-term cache entries
+                before LRU eviction kicks in.
         """
         try:
             from shared.redis_client import redis_client
@@ -602,4 +814,6 @@ class MemoryManager:
             redis_client=redis_client,
             db_session_factory=db_factory,
             agent_id=agent_id,
+            max_long_term_entries=max_long_term_entries,
+            summarize_fn=summarize_fn,
         )

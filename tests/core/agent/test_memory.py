@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import OrderedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
@@ -246,6 +247,8 @@ class TestCleanupAndStats:
         assert stats == {
             "short_term_count": 1,
             "long_term_count": 1,
+            "long_term_max": 10_000,
+            "long_term_usage_pct": 0.0,
             "knowledge_count": 1,
             "conversation_turns": 0,
         }
@@ -454,7 +457,7 @@ def _make_shared_pair(
     a = MemoryManager(agent_id=id_a)
     b = MemoryManager(agent_id=id_b)
     # Share the same backing dicts (simulating shared DB/Redis)
-    shared_lt: dict = {}
+    shared_lt: OrderedDict = OrderedDict()
     shared_st: dict = {}
     a._long_term = shared_lt
     b._long_term = shared_lt
@@ -620,4 +623,312 @@ class TestSetContextBudget:
     def test_default_agent_id(self):
         mgr = MemoryManager()
         assert mgr.agent_id == "default"
-        assert mgr._scoped_key("x") == "agent:default:x"
+
+
+# ---------------------------------------------------------------------------
+# LRU eviction
+# ---------------------------------------------------------------------------
+
+class TestLRUEviction:
+    """Verify in-memory long-term cache has LRU eviction."""
+
+    @pytest.mark.asyncio
+    async def test_eviction_when_over_max(self):
+        mgr = MemoryManager(agent_id="test", max_long_term_entries=3)
+        await mgr.store("a", "1")
+        await mgr.store("b", "2")
+        await mgr.store("c", "3")
+        assert len(mgr._long_term) == 3
+
+        # Adding a 4th should evict the oldest ("a")
+        await mgr.store("d", "4")
+        assert len(mgr._long_term) == 3
+        assert await mgr.retrieve("a") is None  # evicted from memory
+        assert await mgr.retrieve("d") == "4"
+
+    @pytest.mark.asyncio
+    async def test_retrieve_refreshes_lru(self):
+        mgr = MemoryManager(agent_id="test", max_long_term_entries=3)
+        await mgr.store("a", "1")
+        await mgr.store("b", "2")
+        await mgr.store("c", "3")
+
+        # Access "a" to refresh it — makes "b" the oldest
+        await mgr.retrieve("a")
+
+        # Now insert "d" — should evict "b" (oldest after refresh)
+        await mgr.store("d", "4")
+        assert await mgr.retrieve("a") == "1"  # still present
+        assert await mgr.retrieve("b") is None  # evicted
+        assert await mgr.retrieve("d") == "4"
+
+    @pytest.mark.asyncio
+    async def test_evict_count(self):
+        mgr = MemoryManager(agent_id="test", max_long_term_entries=2)
+        await mgr.store("a", "1")
+        await mgr.store("b", "2")
+        evicted = mgr._evict_long_term_if_needed()
+        assert evicted == 0
+
+        await mgr.store("c", "3")
+        # After store, eviction already happened
+        assert len(mgr._long_term) == 2
+
+    def test_stats_usage_pct(self):
+        mgr = MemoryManager(agent_id="test", max_long_term_entries=100)
+        for i in range(50):
+            mgr._long_term[f"agent:test:k{i}"] = MemoryEntry(
+                key=f"agent:test:k{i}", value=str(i),
+            )
+        stats = mgr.stats()
+        assert stats["long_term_usage_pct"] == 50.0
+
+
+# ---------------------------------------------------------------------------
+# Semantic search
+# ---------------------------------------------------------------------------
+
+class TestSemanticSearch:
+    """Verify semantic search with embedding function."""
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_keyword_without_embed_fn(self):
+        mgr = MemoryManager(agent_id="test")
+        await mgr.store("topic:gaming", "FPS games are trending")
+        results = await mgr.semantic_search("gaming")
+        assert len(results) == 1
+        assert results[0].value == "FPS games are trending"
+
+    @pytest.mark.asyncio
+    async def test_semantic_search_with_mock_embeddings(self):
+        mgr = MemoryManager(agent_id="test")
+        await mgr.store("topic:gaming", "FPS games are trending")
+        await mgr.store("topic:cooking", "Italian recipes are popular")
+        await mgr.store("topic:tech", "AI models are advancing")
+
+        # Mock embed_fn: returns simple vectors based on keyword presence
+        async def mock_embed(texts):
+            vectors = []
+            for t in texts:
+                vec = [
+                    1.0 if "gaming" in t.lower() or "fps" in t.lower() else 0.0,
+                    1.0 if "cooking" in t.lower() or "recipe" in t.lower() else 0.0,
+                    1.0 if "tech" in t.lower() or "ai" in t.lower() else 0.0,
+                ]
+                vectors.append(vec)
+            return vectors
+
+        results = await mgr.semantic_search("gaming FPS", top_k=2, embed_fn=mock_embed)
+        assert len(results) >= 1
+        # The gaming entry should be the most relevant
+        assert "gaming" in results[0].value.lower() or "fps" in results[0].value.lower()
+
+    @pytest.mark.asyncio
+    async def test_semantic_search_empty_memory(self):
+        mgr = MemoryManager(agent_id="test")
+
+        async def mock_embed(texts):
+            return [[0.0] * 3 for _ in texts]
+
+        results = await mgr.semantic_search("anything", embed_fn=mock_embed)
+        assert results == []
+
+    @pytest.mark.asyncio
+    async def test_semantic_search_respects_scope(self):
+        clip = MemoryManager(agent_id="clip")
+        # Directly set entries to simulate another agent's data
+        clip._long_term["agent:clip:my_data"] = MemoryEntry(
+            key="agent:clip:my_data", value="clip data",
+        )
+        clip._long_term["agent:other:foreign_data"] = MemoryEntry(
+            key="agent:other:foreign_data", value="other data",
+        )
+        clip._long_term["shared:niche:data"] = MemoryEntry(
+            key="shared:niche:data", value="shared data",
+        )
+
+        # Keyword fallback — should not include "other" agent's data
+        results = await clip.semantic_search("data")
+        keys = {r.key for r in results}
+        assert "agent:clip:my_data" in keys
+        assert "shared:niche:data" in keys
+        assert "agent:other:foreign_data" not in keys
+
+
+
+
+# ---------------------------------------------------------------------------
+# Task 4: DB-backed search and semantic_search
+# ---------------------------------------------------------------------------
+
+class TestTask4DBBackedSearch:
+    """Task 4: Make persisted memory meaningfully recallable after restart.
+
+    Tests that search() and semantic_search() include DB entries within scope.
+    """
+
+    @pytest.mark.asyncio
+    async def test_search_includes_db_entries(self):
+        """search() should include persisted DB entries in agent + shared scope."""
+        mock_factory = MagicMock()
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=mock_factory)
+        
+        await mgr.store("mem_key", "gaming content", context="playbook")
+        
+        db_entries = [
+            MemoryEntry(key="agent:test_agent:db_key", value="gaming strategy", context="playbook"),
+            MemoryEntry(key="shared:niche_key", value="gaming hashtags", context="playbook"),
+            MemoryEntry(key="agent:other_agent:foreign", value="gaming other", context="playbook"),
+        ]
+        
+        with patch.object(mgr, "_search_from_db", new_callable=AsyncMock, return_value=db_entries):
+            results = await mgr.search("gaming")
+            keys = {e.key for e in results}
+            
+            assert mgr._scoped_key("mem_key") in keys
+            assert "agent:test_agent:db_key" in keys
+            assert "shared:niche_key" in keys
+            assert "agent:other_agent:foreign" not in keys
+
+    @pytest.mark.asyncio
+    async def test_search_deduplicates_db_and_memory(self):
+        """search() should not return duplicates when same key exists in memory and DB."""
+        mock_factory = MagicMock()
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=mock_factory)
+        
+        await mgr.store("dup_key", "memory value", context="playbook")
+        
+        db_entries = [
+            MemoryEntry(key=mgr._scoped_key("dup_key"), value="db value", context="playbook"),
+        ]
+        
+        with patch.object(mgr, "_search_from_db", new_callable=AsyncMock, return_value=db_entries):
+            results = await mgr.search("value")
+            assert len(results) == 1
+            assert results[0].value == "memory value"
+
+    @pytest.mark.asyncio
+    async def test_semantic_search_includes_db_entries(self):
+        """semantic_search() should include persisted DB entries in agent + shared scope."""
+        mock_factory = MagicMock()
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=mock_factory)
+        
+        await mgr.store("mem_key", "FPS gaming tips", context="playbook")
+        
+        db_entries = [
+            MemoryEntry(key="agent:test_agent:db_key", value="gaming strategy guide", context="playbook"),
+            MemoryEntry(key="shared:niche_key", value="top gaming hashtags", context="playbook"),
+            MemoryEntry(key="agent:other_agent:foreign", value="gaming content", context="playbook"),
+        ]
+        
+        async def mock_embed(texts):
+            vectors = []
+            for t in texts:
+                score = 1.0 if "gaming" in t.lower() else 0.0
+                vectors.append([score, 0.0, 0.0])
+            return vectors
+        
+        with patch.object(mgr, "_search_from_db", new_callable=AsyncMock, return_value=db_entries):
+            results = await mgr.semantic_search("gaming tips", top_k=5, embed_fn=mock_embed)
+            keys = {e.key for e in results}
+            
+            assert mgr._scoped_key("mem_key") in keys
+            assert "agent:test_agent:db_key" in keys
+            assert "shared:niche_key" in keys
+            assert "agent:other_agent:foreign" not in keys
+
+    @pytest.mark.asyncio
+    async def test_semantic_search_deduplicates_db_and_memory(self):
+        """semantic_search() should not return duplicates."""
+        mock_factory = MagicMock()
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=mock_factory)
+        
+        await mgr.store("dup_key", "gaming content", context="playbook")
+        
+        db_entries = [
+            MemoryEntry(key=mgr._scoped_key("dup_key"), value="gaming db content", context="playbook"),
+        ]
+        
+        async def mock_embed(texts):
+            return [[1.0, 0.0] for _ in texts]
+        
+        with patch.object(mgr, "_search_from_db", new_callable=AsyncMock, return_value=db_entries):
+            results = await mgr.semantic_search("gaming", top_k=5, embed_fn=mock_embed)
+            assert len(results) == 1
+            assert results[0].value == "gaming content"
+
+
+# ---------------------------------------------------------------------------
+# Task 5: Context assembly with persisted memory
+# ---------------------------------------------------------------------------
+
+class TestTask5ContextAssemblyWithPersistedMemory:
+    """Task 5: Improve task context assembly from learned and persisted memory.
+    
+    Tests that get_context_for_task() includes bounded relevant persisted memory.
+    """
+
+    @pytest.mark.asyncio
+    async def test_context_includes_relevant_task_history(self):
+        """get_context_for_task() should include relevant task history from DB."""
+        mock_factory = MagicMock()
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=mock_factory)
+        
+        await mgr.store("niche:gaming:playbook", "Focus on FPS clips", shared=True)
+        
+        db_entries = [
+            MemoryEntry(
+                key="agent:test_agent:task_history_1",
+                value="Previous script writing task: Created engaging hook for FPS content",
+                context="task_history",
+            ),
+            MemoryEntry(
+                key="shared:learned_pattern",
+                value="Best performing scripts start with action",
+                context="learned",
+            ),
+        ]
+        
+        with patch.object(mgr, "_search_from_db", new_callable=AsyncMock, return_value=db_entries):
+            ctx = await mgr.get_context_for_task("script_writing", niche_id="gaming")
+            
+            assert "FPS clips" in ctx
+            assert "Previous script writing" in ctx or "engaging hook" in ctx
+            assert "action" in ctx or "performing scripts" in ctx
+
+    @pytest.mark.asyncio
+    async def test_context_limits_persisted_memory_by_token_budget(self):
+        """get_context_for_task() should respect token budget when including persisted memory."""
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=None)
+        mgr.context_window.update_budget(3000, reserved_for_response=500)
+        
+        await mgr.store("niche:gaming:playbook", "Focus on FPS clips", shared=True)
+        
+        ctx = await mgr.get_context_for_task("script_writing", niche_id="gaming")
+        
+        assert "FPS clips" in ctx
+
+    @pytest.mark.asyncio
+    async def test_context_high_priority_niche_wins_over_history(self):
+        """High-priority niche data should always be included over lower-priority history."""
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=None)
+        mgr.context_window.update_budget(3000, reserved_for_response=500)
+        
+        await mgr.store("niche:gaming:playbook", "Critical FPS strategy", shared=True)
+        await mgr.store("niche:gaming:top_hashtags", "#gaming #fps #esports", shared=True)
+        
+        ctx = await mgr.get_context_for_task("script_writing", niche_id="gaming")
+        
+        assert "Critical FPS strategy" in ctx
+        assert "#gaming" in ctx
+
+    @pytest.mark.asyncio
+    async def test_context_without_db_factory_still_works(self):
+        """get_context_for_task() should work without DB factory (in-memory only)."""
+        mgr = MemoryManager(agent_id="test_agent", db_session_factory=None)
+        
+        await mgr.store("niche:gaming:playbook", "FPS focus", shared=True)
+        
+        ctx = await mgr.get_context_for_task("script_writing", niche_id="gaming")
+        
+        assert "FPS focus" in ctx

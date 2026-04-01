@@ -9,11 +9,57 @@ Handles periodic analytics jobs:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
 
+from shared.observability import log_event
+
 logger = logging.getLogger(__name__)
+
+
+async def _run_bootstrapped_heartbeat() -> dict[str, Any]:
+    from core.agent.bootstrap import run_runtime_heartbeat
+
+    return await run_runtime_heartbeat()
+
+
+async def _run_bootstrapped_trend_analysis(
+    platform: str,
+    country: str,
+) -> dict[str, Any]:
+    from core.agent.bootstrap import bootstrap_agent_system
+
+    system = await bootstrap_agent_system()
+    snapshot = await system.trend_analyzer.scrape_trending(platform, country)
+    return {
+        "platform": snapshot.platform,
+        "country": snapshot.country,
+        "trends_found": len(snapshot.items),
+    }
+
+
+async def _run_bootstrapped_performance_scrape() -> dict[str, Any]:
+    from core.agent.bootstrap import bootstrap_agent_system
+    from core.agent.analyzer_bridge import sync_tracker_playbooks_to_memory
+
+    system = await bootstrap_agent_system()
+    scraped = await system.performance_tracker.scrape_all()
+    synced_niches = await sync_tracker_playbooks_to_memory(
+        system.performance_tracker,
+        system.playbook_builder,
+        memory_manager=system.memory,
+    )
+    return {"posts_scraped": scraped, "synced_niches": synced_niches}
+
+
+async def _run_bootstrapped_prune() -> dict[str, Any]:
+    from core.agent.bootstrap import bootstrap_agent_system
+
+    system = await bootstrap_agent_system()
+    pruned = system.performance_tracker.prune_old_metrics()
+    return {"pruned": pruned}
 
 
 @dataclass
@@ -34,7 +80,7 @@ async def run_heartbeat(
         if heartbeat_fn:
             result = await heartbeat_fn()
         else:
-            result = {"items_checked": 0}
+            result = await _run_bootstrapped_heartbeat()
 
         return AnalyticsTaskResult(
             task_name="heartbeat",
@@ -60,7 +106,7 @@ async def analyze_trends(
         if analyze_fn:
             result = await analyze_fn(platform, country)
         else:
-            result = {"trends_found": 0}
+            result = await _run_bootstrapped_trend_analysis(platform, country)
 
         return AnalyticsTaskResult(
             task_name="analyze_trends",
@@ -84,7 +130,7 @@ async def scrape_performance(
         if scrape_fn:
             result = await scrape_fn()
         else:
-            result = {"posts_scraped": 0}
+            result = await _run_bootstrapped_performance_scrape()
 
         return AnalyticsTaskResult(
             task_name="scrape_performance",
@@ -108,7 +154,7 @@ async def prune_old_metrics(
         if prune_fn:
             result = await prune_fn()
         else:
-            result = {"pruned": 0}
+            result = await _run_bootstrapped_prune()
 
         return AnalyticsTaskResult(
             task_name="prune_old_metrics",
@@ -122,3 +168,103 @@ async def prune_old_metrics(
             success=False,
             error=str(exc),
         )
+
+
+async def _process_analyze_job_async(job_id: int) -> dict[str, Any]:
+    """Load a DB job row, execute an analytics task, and persist status."""
+    from apps.api.src.models.job import Job
+    from shared.job_events import publish_job_event
+    from shared.db.session import async_session
+
+    async with async_session() as db:
+        job = await db.get(Job, job_id)
+        if job is None:
+            raise ValueError(f"Job {job_id} not found")
+
+        metadata = job.metadata_ or {}
+        analyze_type = str(metadata.get("analyze_type", "heartbeat")).lower()
+
+        job.status = "processing"
+        job.error_message = None
+        await db.commit()
+        log_event(
+            logger,
+            "job.worker.status",
+            level="info",
+            job_id=job.id,
+            job_type=job.type,
+            status=job.status,
+            source="worker.analytics",
+        )
+        await publish_job_event(
+            job_id=job.id,
+            status=job.status,
+            job_type=job.type,
+            source="worker",
+        )
+
+        if analyze_type == "trends":
+            result = await analyze_trends(
+                platform=str(metadata.get("platform", "tiktok")),
+                country=str(metadata.get("country", "US")),
+            )
+        elif analyze_type == "performance":
+            result = await scrape_performance()
+        elif analyze_type == "prune":
+            result = await prune_old_metrics()
+        else:
+            result = await run_heartbeat()
+
+        if result.success:
+            job.status = "completed"
+            merged = dict(metadata)
+            merged["analyze_result"] = result.data or {}
+            job.metadata_ = merged
+            job.error_message = None
+        else:
+            job.status = "failed"
+            job.error_message = result.error
+
+        await db.commit()
+        await db.refresh(job)
+        log_event(
+            logger,
+            "job.worker.status",
+            level="info",
+            job_id=job.id,
+            job_type=job.type,
+            status=job.status,
+            source="worker.analytics",
+            error=job.error_message,
+            output_path=job.output_path,
+        )
+        await publish_job_event(
+            job_id=job.id,
+            status=job.status,
+            job_type=job.type,
+            source="worker",
+            error_message=job.error_message,
+            output_path=job.output_path,
+            metadata=job.metadata_,
+        )
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "output_path": job.output_path,
+            "error": job.error_message,
+        }
+
+
+def process_analyze_job(job_id: int) -> dict[str, Any]:
+    """Celery entrypoint for an analyze job row."""
+    return asyncio.run(_process_analyze_job_async(job_id))
+
+
+try:
+    from core.workers.celery_app import app as celery_app
+
+    if hasattr(celery_app, "task"):
+        celery_app.task(name="core.workers.analytics_worker.process_analyze_job")(process_analyze_job)
+except Exception:  # pragma: no cover
+    # Keep module importable in test envs without celery runtime.
+    pass

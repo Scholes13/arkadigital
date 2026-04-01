@@ -9,10 +9,15 @@ Configures the Celery application with dedicated queues per worker type:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
 
+from core.agent.bootstrap import bootstrap_agent_runtime_for_worker
+from shared.logging_setup import configure_logging
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 # Queue/exchange names
@@ -57,6 +62,13 @@ def get_celery_config(
         "task_time_limit": 900,            # hard kill 15 min
         # Result expiry
         "result_expires": 86400,           # 24 hours
+        # Ensure worker modules are imported so task registrations are loaded
+        "imports": [
+            "core.workers.clip_worker",
+            "core.workers.videogen_worker",
+            "core.workers.publish_worker",
+            "core.workers.analytics_worker",
+        ],
         "task_queues": {
             QUEUE_CLIP: {"exchange": QUEUE_CLIP, "routing_key": QUEUE_CLIP},
             QUEUE_VIDEOGEN: {"exchange": QUEUE_VIDEOGEN, "routing_key": QUEUE_VIDEOGEN},
@@ -94,6 +106,16 @@ def create_celery_app(
     app = Celery("arka")
     config = get_celery_config(broker_url, result_backend)
     app.config_from_object(config)
+
+    try:
+        from celery.signals import worker_process_init
+
+        @worker_process_init.connect(weak=False)
+        def _bootstrap_agent_system_for_worker(**kwargs: Any) -> None:  # noqa: ARG001
+            bootstrap_agent_runtime_for_worker()
+    except Exception:
+        logger.debug("Celery worker bootstrap hook unavailable")
+
     return app
 
 
