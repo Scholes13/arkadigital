@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     MINIO_SECRET_KEY: str = "minioadmin"
     MINIO_BUCKET: str = "arka-media"
 
+    # 9Router - unified LLM routing
+    NINEROUTER_URL: str = "http://ninerouter:20128/v1"
+    NINEROUTER_API_KEY: str = ""
+
     # LLM
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
@@ -40,6 +44,11 @@ class Settings(BaseSettings):
 
     # Security
     CREDENTIAL_ENCRYPTION_KEY: str = ""
+
+    # Logging
+    LOG_LEVEL: str = "INFO"
+    LOG_JSON: bool = True
+    LOG_FILE: str = ""
 
 
 settings = Settings()

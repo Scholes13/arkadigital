@@ -172,3 +172,25 @@ class TestStats:
         assert stats["total_tracked"] == 2
         assert "gaming" in stats["niches"]
         assert "tiktok" in stats["platforms"]
+
+
+class TestRestorationHierarchy:
+    def test_parent_niche_id_returns_parent_for_subniche(self):
+        tracker = PerformanceTracker()
+        assert tracker.parent_niche_id("restorasi:restorasi-mobil") == "restorasi"
+        assert tracker.parent_niche_id("gaming") is None
+
+    def test_aggregate_parent_restorasi_collects_children(self):
+        tracker = PerformanceTracker()
+
+        mobil = tracker.track_post("p1", "youtube", niche_id="restorasi:restorasi-mobil", content_type="ai_generated")
+        mobil.metrics = {"views": 1000, "likes": 100, "comments": 10, "shares": 5}
+
+        rumah = tracker.track_post("p2", "youtube", niche_id="restorasi:renovasi-rumah", content_type="ai_generated")
+        rumah.metrics = {"views": 3000, "likes": 150, "comments": 20, "shares": 10}
+
+        insights = tracker.aggregate_to_playbook("restorasi")
+
+        assert insights.total_posts == 2
+        assert insights.avg_views == 2000.0
+        assert insights.content_type_scores["ai_generated"] == 2000.0

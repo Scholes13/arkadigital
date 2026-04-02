@@ -25,6 +25,31 @@
 
 ## Active Tasks
 
+### 2026-04-02 - Restoration timelapse engine on Flow
+- Status: completed
+- Owner: PM Agent
+- Delegates: `@coder_backend`, `@qa`, `@reviewer`
+- Scope:
+  - restore the missing Flow educational agent support modules in this clean worktree so the current agent package and tests are coherent again,
+  - add a Flow-first restoration timelapse planning and execution path for the parent niche `restorasi` and the three launch subniches,
+  - preserve chained continuity through last-frame reuse, add beat-aware duration handling and safe time-compression for timelapse pacing,
+  - extend learning and memory sync so restoration subniche data rolls up into a parent restoration playbook,
+  - add durable agent-facing restoration rules and playbooks plus a simple trial entrypoint for local runs.
+- Risks:
+  - the branch snapshot is missing agent files already referenced by imports, so baseline repair must not mask new restoration regressions,
+  - Flow duration support may differ between prompt intent and API behavior, so composition fallback must enforce the planned runtime cleanly,
+  - hierarchical subniche rollups could drift from existing flat niche expectations if builder and tracker changes are not kept backward compatible.
+- Verification:
+  - ran `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_educational_shorts_agent.py -q` -> `13 passed`,
+  - ran `pytest tests/core/agent/test_restoration_timelapse_agent.py -q` -> `26 passed`,
+  - ran `pytest tests/core/agent/test_restoration_timelapse_scorer.py tests/core/agent/test_analyzer_bridge.py tests/core/analyzers/test_learning.py tests/core/analyzers/test_performance.py -q` -> `47 passed`,
+  - ran `pytest tests/core/agent/test_run_restoration_timelapse_agent.py tests/core/agent/test_restoration_timelapse_agent.py tests/core/agent/test_restoration_timelapse_scorer.py tests/core/agent/test_analyzer_bridge.py tests/core/agent/test_flow_short_runner.py tests/core/agent/test_educational_shorts_agent.py tests/core/analyzers/test_learning.py tests/core/analyzers/test_performance.py -q` -> `97 passed, 1 warning`,
+  - ran `pytest tests/core/agent/test_bootstrap.py -q` -> `7 passed`,
+  - restored the missing shared/runtime baseline modules referenced by API and worker imports, then ran `pytest tests/core/workers/test_workers.py tests/api/routers tests/api/websocket tests/shared/test_logging_setup.py tests/shared/test_observability.py tests/shared/test_job_events.py tests/shared/test_agent_lane_config.py tests/shared/test_harness_contract.py -q` through focused checkpoints with all targeted suites green,
+  - ran full `pytest -q` -> `1083 passed, 61 warnings`,
+  - validated `docker compose config` after adding a local `.env`, corrected compose service connectivity overrides for container-internal hostnames, rebuilt the API image with `opencv-python-headless`, and verified the worktree stack is up on non-conflicting ports: API `8001`, dashboard `3001`, Postgres `5433`, Redis `6380`, MinIO `9002/9003`,
+  - reviewed changed files locally against `docs/coding_standards.json`; reviewer and QA lanes were attempted repeatedly but the local review endpoint disconnected before completion, so final sign-off used passing verification evidence plus earlier task-level reviewer approvals.
+
 ### 2026-04-01 - Agent system runtime closure
 - Status: completed
 - Owner: PM Agent

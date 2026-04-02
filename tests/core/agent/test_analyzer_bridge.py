@@ -73,3 +73,39 @@ class TestSyncPerformanceTrackerToMemory:
         assert synced_niches == ["history"]
         assert await memory.retrieve("niche:history:playbook") is not None
         assert await memory.retrieve("niche:history:best_times") is not None
+
+    @pytest.mark.asyncio
+    async def test_sync_tracker_playbooks_to_memory_also_writes_parent_restorasi_rollup(self):
+        from core.agent.analyzer_bridge import sync_tracker_playbooks_to_memory
+        from core.agent.memory import MemoryManager
+
+        memory = MemoryManager(agent_id="bridge_restoration")
+        tracker = PerformanceTracker()
+        builder = PlaybookBuilder()
+
+        mobil = tracker.track_post(
+            "resto-1",
+            "youtube",
+            niche_id="restorasi:restorasi-mobil",
+            content_type="ai_generated",
+        )
+        mobil.metrics = {"views": 4000, "likes": 400, "comments": 50, "shares": 30}
+
+        rumah = tracker.track_post(
+            "resto-2",
+            "youtube",
+            niche_id="restorasi:renovasi-rumah",
+            content_type="ai_generated",
+        )
+        rumah.metrics = {"views": 2000, "likes": 150, "comments": 20, "shares": 10}
+
+        synced_niches = await sync_tracker_playbooks_to_memory(
+            tracker,
+            builder,
+            memory_manager=memory,
+        )
+
+        assert "restorasi:restorasi-mobil" in synced_niches
+        assert "restorasi:renovasi-rumah" in synced_niches
+        assert "restorasi" in synced_niches
+        assert await memory.retrieve("niche:restorasi:playbook") is not None

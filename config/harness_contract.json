@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "superpowers": {
+    "process_authority": "primary"
+  },
+  "execution_types": [
+    "worker",
+    "explorer",
+    "reviewer",
+    "debugger",
+    "planner",
+    "default"
+  ],
+  "roles": {
+    "pm_agent": {
+      "preferred_type": "default",
+      "fallback_types": [],
+      "lane": "planner",
+      "description": "Primary orchestration and planning agent",
+      "metadata": {
+        "lane_reason": "pm_agent stays broad by default but may route heavy planning work through the planner lane"
+      }
+    },
+    "coder_backend": {
+      "preferred_type": "worker",
+      "fallback_types": [],
+      "lane": "worker",
+      "description": "Backend implementation: FastAPI, Celery, SQLAlchemy, Alembic"
+    },
+    "coder_frontend": {
+      "preferred_type": "worker",
+      "fallback_types": [],
+      "lane": "worker",
+      "description": "Frontend implementation: Next.js, React, Tailwind"
+    },
+    "qa": {
+      "preferred_type": "explorer",
+      "fallback_types": ["worker"],
+      "lane": "qa",
+      "description": "Verification and testing",
+      "metadata": {
+        "lane_modes": {
+          "read_only": "qa:read_only",
+          "test_asset_work": "qa:test_asset_work"
+        }
+      }
+    },
+    "reviewer": {
+      "preferred_type": "reviewer",
+      "fallback_types": ["explorer"],
+      "lane": "reviewer",
+      "description": "Architecture drift checks, security review, contract validation"
+    },
+    "debugger": {
+      "preferred_type": "debugger",
+      "fallback_types": ["explorer"],
+      "lane": "debugger",
+      "description": "Systematic bug investigation and root cause analysis"
+    },
+    "planner": {
+      "preferred_type": "planner",
+      "fallback_types": [],
+      "lane": "planner",
+      "description": "Long-form planning and adjudication"
+    },
+    "researcher": {
+      "preferred_type": "explorer",
+      "fallback_types": [],
+      "lane": "explorer",
+      "description": "Repository exploration and impact analysis"
+    },
+    "explorer": {
+      "preferred_type": "explorer",
+      "fallback_types": [],
+      "lane": "explorer",
+      "description": "Read-only tracing and codebase exploration"
+    }
+  },
+  "notes": [
+    "superpowers.process_authority=primary means the main process retains final authority",
+    "execution_types list the conceptual harness roles available",
+    "roles map conceptual ownership to preferred execution type and lane",
+    "qa role supports two modes: read_only (explorer) and test_asset_work (worker)",
+    "mode-qualified lane references use the format <lane>:<mode>, for example qa:read_only",
+    "fallback_types provide alternatives when preferred type is unavailable",
+    "lane references must exist in config/agent_lanes.json",
+    "qa lane modes map to qa:read_only and qa:test_asset_work in agent_lanes.json"
+  ],
+  "validation_rules": [
+    "All lane references must exist in agent_lanes.json",
+    "All execution_types must be known harness types"
+  ]
+}

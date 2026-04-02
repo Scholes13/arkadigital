@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "default_timeout_ms": 90000,
+  "default_retries": 2,
+  "providers": {
+    "router9": {
+      "type": "openai_compatible",
+      "base_url": "http://localhost:20128/v1",
+      "api_key_env": "NINEROUTER_API_KEY",
+      "supports_models_endpoint": true
+    },
+    "codex_builtin": {
+      "type": "codex_builtin"
+    }
+  },
+  "lanes": {
+    "worker": {
+      "description": "Backend and frontend implementation lane",
+      "primary": {
+        "provider": "router9",
+        "model": "Coder",
+        "timeout_ms": 120000,
+        "retries": 2
+      },
+      "fallback": {
+        "provider": "codex_builtin",
+        "model": "gpt-5.4"
+      }
+    },
+    "reviewer": {
+      "description": "Architecture and standards review lane",
+      "primary": {
+        "provider": "router9",
+        "model": "Debugger",
+        "timeout_ms": 150000,
+        "retries": 2
+      },
+      "fallback": {
+        "provider": "codex_builtin",
+        "model": "gpt-5.4"
+      }
+    },
+    "debugger": {
+      "description": "Critical debugging and root-cause lane",
+      "primary": {
+        "provider": "router9",
+        "model": "Debugger",
+        "timeout_ms": 180000,
+        "retries": 2
+      },
+      "fallback": {
+        "provider": "codex_builtin",
+        "model": "gpt-5.4"
+      }
+    },
+    "planner": {
+      "description": "Long-form planning and adjudication lane",
+      "primary": {
+        "provider": "router9",
+        "model": "Debugger",
+        "timeout_ms": 180000,
+        "retries": 2
+      },
+      "fallback": {
+        "provider": "codex_builtin",
+        "model": "gpt-5.4"
+      }
+    },
+    "explorer": {
+      "description": "Read-only tracing and repo exploration lane",
+      "primary": {
+        "provider": "router9",
+        "model": "Viewer",
+        "timeout_ms": 60000,
+        "retries": 1
+      },
+      "fallback": {
+        "provider": "codex_builtin",
+        "model": "gpt-5.4"
+      }
+    },
+    "qa": {
+      "description": "Verification lane",
+      "modes": {
+        "read_only": {
+          "provider": "router9",
+          "model": "Viewer"
+        },
+        "test_asset_work": {
+          "provider": "router9",
+          "model": "Coder"
+        }
+      },
+      "fallback": {
+        "provider": "codex_builtin",
+        "model": "gpt-5.4"
+      }
+    }
+  }
+}

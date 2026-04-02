@@ -105,7 +105,7 @@ class PerformanceTracker:
         """List all tracked posts, optionally filtered by niche."""
         posts = list(self._tracked.values())
         if niche_id:
-            posts = [p for p in posts if p.niche_id == niche_id]
+            posts = self._posts_for_niche(niche_id, posts)
         return posts
 
     # -- Scraping ------------------------------------------------------------
@@ -157,7 +157,7 @@ class PerformanceTracker:
 
     def aggregate_to_playbook(self, niche_id: str) -> AggregatedInsights:
         """Compute aggregated insights for a niche from tracked posts."""
-        posts = [p for p in self._tracked.values() if p.niche_id == niche_id]
+        posts = self._posts_for_niche(niche_id, list(self._tracked.values()))
 
         if not posts:
             return AggregatedInsights(niche_id=niche_id)
@@ -203,6 +203,32 @@ class PerformanceTracker:
             best_posting_hours=best_hours,
             content_type_scores=content_scores,
         )
+
+    @staticmethod
+    def parent_niche_id(niche_id: str) -> str | None:
+        """Return the parent niche id for hierarchical niche keys."""
+        if ":" not in niche_id:
+            return None
+        return niche_id.split(":", 1)[0]
+
+    def child_niche_ids(self, parent_niche_id: str) -> list[str]:
+        """Return tracked child niche ids for a parent niche."""
+        children = {
+            post.niche_id
+            for post in self._tracked.values()
+            if post.niche_id.startswith(f"{parent_niche_id}:")
+        }
+        return sorted(children)
+
+    def _posts_for_niche(self, niche_id: str, posts: list[TrackedPost]) -> list[TrackedPost]:
+        """Return direct or rolled-up posts for a niche id."""
+        if ":" in niche_id:
+            return [post for post in posts if post.niche_id == niche_id]
+        return [
+            post
+            for post in posts
+            if post.niche_id == niche_id or post.niche_id.startswith(f"{niche_id}:")
+        ]
 
     # -- Stats ---------------------------------------------------------------
 

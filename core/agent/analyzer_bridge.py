@@ -54,8 +54,16 @@ async def sync_tracker_playbooks_to_memory(
     memory_manager: MemoryManager | None = None,
 ) -> list[str]:
     memory = memory_manager or get_agent_system().memory
-    niches = [niche for niche in tracker.stats().get("niches", []) if niche]
+    niches = sorted(niche for niche in tracker.stats().get("niches", []) if niche)
     synced: list[str] = []
+    parent_niches: set[str] = set()
+
+    for niche_id in niches:
+        playbook_builder.clear_data(niche_id)
+        parent_niche_id = tracker.parent_niche_id(niche_id)
+        if parent_niche_id:
+            playbook_builder._playbooks.pop(parent_niche_id, None)
+            parent_niches.add(parent_niche_id)
 
     for niche_id in niches:
         for post in tracker.list_tracked(niche_id):
@@ -73,5 +81,14 @@ async def sync_tracker_playbooks_to_memory(
             memory_manager=memory,
         )
         synced.append(niche_id)
+
+    for parent_niche_id in sorted(parent_niches):
+        playbook_builder.update_playbook(parent_niche_id)
+        await sync_playbook_to_memory(
+            playbook_builder,
+            niche_id=parent_niche_id,
+            memory_manager=memory,
+        )
+        synced.append(parent_niche_id)
 
     return synced

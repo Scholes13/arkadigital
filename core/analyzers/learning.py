@@ -95,7 +95,7 @@ class PlaybookBuilder:
 
     def update_playbook(self, niche_id: str) -> NichePlaybook:
         """Recompute the playbook from all post data for a niche."""
-        posts = self._post_data.get(niche_id, [])
+        posts = self._posts_for_niche(niche_id)
 
         if not posts:
             playbook = NichePlaybook(niche_id=niche_id)
@@ -173,6 +173,33 @@ class PlaybookBuilder:
 
         self._playbooks[niche_id] = playbook
         return playbook
+
+    @staticmethod
+    def parent_niche_id(niche_id: str) -> str | None:
+        """Return the parent niche id for hierarchical niche keys."""
+        if ":" not in niche_id:
+            return None
+        return niche_id.split(":", 1)[0]
+
+    def child_niche_ids(self, parent_niche_id: str) -> list[str]:
+        """Return known child niche ids for a parent niche."""
+        children = {
+            niche_id
+            for niche_id in self._post_data
+            if niche_id.startswith(f"{parent_niche_id}:")
+        }
+        return sorted(children)
+
+    def _posts_for_niche(self, niche_id: str) -> list[dict[str, Any]]:
+        """Return direct or rolled-up post records for a niche."""
+        if ":" in niche_id:
+            return list(self._post_data.get(niche_id, []))
+
+        posts: list[dict[str, Any]] = []
+        for key, values in self._post_data.items():
+            if key == niche_id or key.startswith(f"{niche_id}:"):
+                posts.extend(values)
+        return posts
 
     def get_playbook(self, niche_id: str) -> NichePlaybook | None:
         """Get the current playbook for a niche."""

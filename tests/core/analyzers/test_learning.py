@@ -155,3 +155,43 @@ class TestPlaybookBuilder:
         builder.clear_data("n")
         assert builder.get_playbook("n") is None
         assert "n" not in builder._post_data
+
+    def test_parent_restorasi_rollup_aggregates_subniches(self):
+        builder = PlaybookBuilder()
+        builder.add_post_data(
+            "restorasi:restorasi-mobil",
+            "ai_generated",
+            {"views": 9000, "likes": 900, "comments": 120, "shares": 80},
+            hashtags=["restorasi", "mobil"],
+            posting_hour=20,
+        )
+        builder.add_post_data(
+            "restorasi:renovasi-rumah",
+            "ai_generated",
+            {"views": 3000, "likes": 210, "comments": 30, "shares": 20},
+            hashtags=["restorasi", "rumah"],
+            posting_hour=18,
+        )
+
+        playbook = builder.update_playbook("restorasi")
+
+        assert playbook.niche_id == "restorasi"
+        assert playbook.total_posts_analyzed == 2
+        assert playbook.content_type_scores["ai_generated"] == 6000.0
+        assert "restorasi" in playbook.top_hashtags
+
+    def test_parent_restorasi_rollup_handles_partial_subniche_data(self):
+        builder = PlaybookBuilder()
+        builder.add_post_data(
+            "restorasi:restorasi-objek-kecil",
+            "ai_generated",
+            {"views": 2400, "likes": 200, "comments": 20, "shares": 10},
+            hashtags=["restorasi", "objek"],
+            posting_hour=9,
+        )
+
+        playbook = builder.update_playbook("restorasi")
+
+        assert playbook.total_posts_analyzed == 1
+        assert playbook.best_posting_hours == [9]
+        assert playbook.content_type_scores["ai_generated"] == 2400.0
