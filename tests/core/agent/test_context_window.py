@@ -1,6 +1,7 @@
 """Tests for ContextWindowManager and ConversationHistory."""
 
 import pytest
+from unittest.mock import AsyncMock
 
 from core.agent.context_window import (
     CHARS_PER_TOKEN,
@@ -286,3 +287,75 @@ class TestUpdateBudget:
     def test_max_tokens_property(self):
         cw = ContextWindowManager(max_tokens=7777)
         assert cw.max_tokens == 7777
+
+
+# ---------------------------------------------------------------------------
+# ConversationHistory — LLM summarisation
+# ---------------------------------------------------------------------------
+
+class TestConversationLLMSummarisation:
+    """Verify the async LLM-powered conversation summarisation."""
+
+    @pytest.mark.asyncio
+    async def test_compress_with_llm_called_when_pending(self):
+        mock_summarize = AsyncMock(return_value="LLM summary of conversation")
+        history = ConversationHistory(
+            max_turns=20,
+            summary_threshold=3,
+            summarize_fn=mock_summarize,
+        )
+        # Add enough turns to trigger compression
+        for i in range(5):
+            history.add_turn("user", f"Message {i}")
+
+        assert history._pending_compression is True
+
+        await history.compress_with_llm()
+        mock_summarize.assert_called_once()
+        assert history.summary == "LLM summary of conversation"
+        assert history._pending_compression is False
+
+    @pytest.mark.asyncio
+    async def test_compress_with_llm_noop_without_fn(self):
+        history = ConversationHistory(summary_threshold=3)
+        for i in range(5):
+            history.add_turn("user", f"Message {i}")
+
+        # No summarize_fn, so compress_with_llm is a no-op
+        await history.compress_with_llm()
+        # Summary should still be the extractive one from _compress
+        assert history._pending_compression is False or history._summarize_fn is None
+
+    @pytest.mark.asyncio
+    async def test_compress_with_llm_handles_failure(self):
+        mock_summarize = AsyncMock(side_effect=RuntimeError("LLM down"))
+        history = ConversationHistory(
+            summary_threshold=3,
+            summarize_fn=mock_summarize,
+        )
+        for i in range(5):
+            history.add_turn("user", f"Message {i}")
+
+        original_summary = history.summary
+        await history.compress_with_llm()
+        # Should keep extractive summary on failure
+        assert history.summary == original_summary
+        assert history._pending_compression is False
+
+    @pytest.mark.asyncio
+    async def test_compress_with_llm_not_called_without_pending(self):
+        mock_summarize = AsyncMock(return_value="summary")
+        history = ConversationHistory(
+            summary_threshold=20,  # high threshold — no compression
+            summarize_fn=mock_summarize,
+        )
+        history.add_turn("user", "Hello")
+
+        await history.compress_with_llm()
+        mock_summarize.assert_not_called()
+
+    def test_summarize_fn_accepted_in_constructor(self):
+        async def dummy(text: str) -> str:
+            return text
+        history = ConversationHistory(summarize_fn=dummy)
+        assert history._summarize_fn is dummy

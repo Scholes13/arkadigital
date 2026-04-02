@@ -1,4 +1,4 @@
-﻿"""External educational fact sourcing and topic deduplication."""
+"""External educational fact sourcing and topic deduplication."""
 
 from __future__ import annotations
 

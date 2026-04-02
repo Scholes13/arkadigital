@@ -161,6 +161,7 @@ async def bootstrap_agent_system(
         orchestrator = AgentOrchestrator(
             llm_fn=llm_adapter,
             memory=memory,
+            brain=brain,
         )
         heartbeat = HeartbeatChecker(
             checklist_path=str(knowledge_path / "HEARTBEAT.md"),

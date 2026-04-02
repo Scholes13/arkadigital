@@ -24,6 +24,7 @@ class TestBootstrapAgentSystem:
         assert first is second
         assert first.memory.agent_id == "test_agent"
         assert first.orchestrator is not None
+        assert first.orchestrator._brain is first.brain
         assert first.heartbeat is not None
 
     @pytest.mark.asyncio

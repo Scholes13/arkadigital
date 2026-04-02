@@ -103,7 +103,7 @@ class MemoryManager:
             max_tokens=context_window_tokens,
         )
         self._summarize_fn = summarize_fn
-        self._conversation = ConversationHistory()
+        self._conversation = ConversationHistory(summarize_fn=summarize_fn)
 
     # -- properties ----------------------------------------------------------
 

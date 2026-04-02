@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 from scripts.run_restoration_timelapse_agent import build_parser, run_cli
 
@@ -103,3 +106,18 @@ def test_run_cli_prints_summary_and_returns_zero(capsys):
             "dry_run_publish": True,
         }
     ]
+
+
+def test_script_help_runs_when_executed_directly():
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = repo_root / "scripts" / "run_restoration_timelapse_agent.py"
+
+    result = subprocess.run(
+        [sys.executable, str(script_path), "--help"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "Run the restoration timelapse agent locally." in result.stdout

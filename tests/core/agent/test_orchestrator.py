@@ -584,3 +584,46 @@ class TestMemoryToolHandlers:
         trace = await orch.execute_task({"type": "general"})
 
         assert "recall_memory" in calls  # went to default executor
+
+
+# ---------------------------------------------------------------------------
+# Brain auto-sync budget
+# ---------------------------------------------------------------------------
+
+class TestOrchestratorBrainAutoSync:
+    """Verify the orchestrator auto-syncs context budget from Brain."""
+
+    @pytest.mark.asyncio
+    async def test_auto_sync_budget_from_brain(self):
+        memory = MemoryManager(agent_id="test")
+
+        # Mock brain with get_context_limit
+        class MockBrain:
+            def get_context_limit(self, task_type):
+                return 500_000  # simulate a big model
+
+        async def mock_llm(messages, tools):
+            return {"content": ""}
+
+        orch = AgentOrchestrator(
+            llm_fn=mock_llm,
+            memory=memory,
+            brain=MockBrain(),
+        )
+        await orch.execute_task({"type": "script_writing"})
+
+        # Memory context window should now reflect the brain's budget
+        assert memory.context_window.max_tokens == 500_000
+
+    @pytest.mark.asyncio
+    async def test_no_brain_keeps_default_budget(self):
+        memory = MemoryManager(agent_id="test", context_window_tokens=8000)
+
+        async def mock_llm(messages, tools):
+            return {"content": ""}
+
+        orch = AgentOrchestrator(llm_fn=mock_llm, memory=memory)
+        await orch.execute_task({"type": "general"})
+
+        # Should keep the default budget
+        assert memory.context_window.max_tokens == 8000

@@ -179,6 +179,14 @@ class TestKnowledgeBase:
         count = mgr.load_knowledge_from_files("/nonexistent/path")
         assert count == 0
 
+    def test_forwards_summarize_fn_to_conversation_history(self):
+        async def summarize(text: str) -> str:
+            return text
+
+        mgr = MemoryManager(summarize_fn=summarize)
+
+        assert mgr.conversation._summarize_fn is summarize
+
 
 # ---------------------------------------------------------------------------
 # Context assembly

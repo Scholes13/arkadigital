@@ -1,4 +1,4 @@
-﻿"""Flow-backed short video runner for chained segment generation."""
+"""Flow-backed short video runner for chained segment generation."""
 
 from __future__ import annotations
 

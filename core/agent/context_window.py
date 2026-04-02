@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Callable, Awaitable
 
 logger = logging.getLogger(__name__)
 
@@ -223,12 +223,21 @@ class ConversationHistory:
     Keeps the most recent turns and summarises older ones to stay
     within a token budget.
 
+    Supports an optional async ``summarize_fn`` for LLM-powered
+    abstractive summaries.  When not provided, falls back to simple
+    extractive summarisation (truncate to 200 chars per turn).
+
     Usage::
 
         history = ConversationHistory(max_turns=20, summary_threshold=15)
         history.add_turn("user", "What's trending in gaming?")
         history.add_turn("assistant", "Currently FPS games are trending...")
         messages = history.get_messages()
+
+        # With LLM summarizer:
+        async def my_summarizer(text: str) -> str:
+            return await brain.complete(text, "general")
+        history = ConversationHistory(summarize_fn=my_summarizer)
     """
 
     def __init__(
@@ -236,18 +245,26 @@ class ConversationHistory:
         max_turns: int = 20,
         summary_threshold: int = 15,
         max_tokens: int = 4000,
+        summarize_fn: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         """
         Args:
             max_turns: Maximum turns to keep in full.
             summary_threshold: When turns exceed this, older ones get summarised.
             max_tokens: Token budget for conversation context.
+            summarize_fn: Optional async callable that takes a conversation
+                text block and returns a concise summary string.  When set,
+                :meth:`compress_with_llm` uses it for abstractive summaries
+                instead of the default extractive approach.
         """
         self._max_turns = max_turns
         self._summary_threshold = summary_threshold
         self._max_tokens = max_tokens
         self._turns: list[dict[str, str]] = []
         self._summary: str = ""
+        self._summarize_fn = summarize_fn
+        # Pending turns waiting for async LLM summarisation
+        self._pending_compression: bool = False
 
     @property
     def turns(self) -> list[dict[str, str]]:
@@ -267,12 +284,50 @@ class ConversationHistory:
         """Add a conversation turn.
 
         If turns exceed the threshold, older turns are compressed
-        into the summary.
+        into the summary.  Uses extractive compression synchronously.
+        If an LLM summarize_fn is configured, call :meth:`compress_with_llm`
+        separately for abstractive summarisation.
         """
         self._turns.append({"role": role, "content": content})
 
         if len(self._turns) > self._summary_threshold:
             self._compress()
+            if self._summarize_fn is not None:
+                self._pending_compression = True
+
+    async def compress_with_llm(self) -> None:
+        """Re-summarise the conversation summary using the LLM.
+
+        Should be called periodically (e.g. before a planning step)
+        when an ``summarize_fn`` is configured.  This upgrades the
+        extractive summary produced by :meth:`_compress` into a
+        concise abstractive summary.
+
+        No-op if no ``summarize_fn`` was provided or no compression
+        is pending.
+        """
+        if not self._summarize_fn or not self._pending_compression:
+            return
+        if not self._summary:
+            self._pending_compression = False
+            return
+
+        try:
+            prompt = (
+                "Summarise the following conversation history into a concise "
+                "paragraph. Keep key decisions, actions taken, results, and "
+                "any important context. Be brief but complete.\n\n"
+                f"{self._summary}"
+            )
+            self._summary = await self._summarize_fn(prompt)
+            self._pending_compression = False
+            logger.debug(
+                "LLM conversation summary updated (%d chars)",
+                len(self._summary),
+            )
+        except Exception as exc:
+            logger.warning("LLM summarisation failed, keeping extractive summary: %s", exc)
+            self._pending_compression = False
 
     def _compress(self) -> None:
         """Move older turns into the summary string.

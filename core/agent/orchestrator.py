@@ -96,6 +96,7 @@ class AgentOrchestrator:
         tool_executor: Callable[..., Awaitable[ToolResult]] | None = None,
         max_iterations: int = MAX_ITERATIONS,
         memory: Any | None = None,
+        brain: Any | None = None,
     ) -> None:
         """
         Args:
@@ -104,11 +105,13 @@ class AgentOrchestrator:
             tool_executor: Async callable that executes (tool_name, params) → ToolResult.
             max_iterations: Safety limit on ReAct loop iterations.
             memory: Optional MemoryManager for context injection and persistence.
+            brain: Optional Brain instance for auto-syncing context budget.
         """
         self._llm_fn = llm_fn or self._default_llm
         self._tool_executor = tool_executor or self._default_tool_executor
         self._max_iterations = max_iterations
         self._memory = memory
+        self._brain = brain
 
     # -- public API ----------------------------------------------------------
 
@@ -163,6 +166,19 @@ class AgentOrchestrator:
             if self._memory:
                 task_type = task.get("type", "general")
                 niche_id = task.get("niche") or task.get("niche_id")
+
+                # Auto-sync context budget from Brain's model limits
+                if self._brain:
+                    context_limit = self._brain.get_context_limit(task_type)
+                    self._memory.set_context_budget(context_limit)
+                    logger.debug(
+                        "Auto-synced context budget to %d tokens for task %s",
+                        context_limit, task_type,
+                    )
+
+                # Upgrade conversation summary with LLM if available
+                await self._memory.conversation.compress_with_llm()
+
                 context = await self._memory.get_context_for_task(
                     task_type, niche_id=niche_id,
                 )
