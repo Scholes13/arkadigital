@@ -6,20 +6,17 @@ provides health checks, and tracks account state (depleted, rate-limited).
 
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime, timedelta
+from importlib import import_module
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from core.videogen.adapters.base import BaseAdapter
-from core.videogen.adapters.fal_adapter import FalAdapter
-from core.videogen.adapters.piapi_adapter import PiAPIAdapter
-from core.videogen.adapters.wavespeed_adapter import WaveSpeedAdapter
-from core.videogen.adapters.runway_adapter import RunwayAdapter
-from core.videogen.adapters.sora_adapter import SoraAdapter
-from core.videogen.adapters.veo_adapter import VeoAdapter
-from core.videogen.adapters.hailuo_adapter import HailuoAdapter
+from core.videogen.adapters.flow_adapter import FlowAdapter
 from core.videogen.adapters.playwright_adapter import PlaywrightAdapter
 from core.videogen.oauth.base import OAuthSessionManager
+from shared.encryption import decrypt_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -28,18 +25,23 @@ LAYER_PRIORITY = {"api": 1, "oauth": 2, "playwright": 3}
 
 # Aggregator → adapter class mapping
 AGGREGATOR_ADAPTERS = {
-    "fal": FalAdapter,
-    "piapi": PiAPIAdapter,
-    "wavespeed": WaveSpeedAdapter,
+    "fal": ("core.videogen.adapters.fal_adapter", "FalAdapter"),
+    "piapi": ("core.videogen.adapters.piapi_adapter", "PiAPIAdapter"),
+    "wavespeed": ("core.videogen.adapters.wavespeed_adapter", "WaveSpeedAdapter"),
 }
 
 # Direct provider → adapter class mapping
 DIRECT_ADAPTERS = {
-    "runway": RunwayAdapter,
-    "sora": SoraAdapter,
-    "veo": VeoAdapter,
-    "hailuo": HailuoAdapter,
+    "runway": ("core.videogen.adapters.runway_adapter", "RunwayAdapter"),
+    "sora": ("core.videogen.adapters.sora_adapter", "SoraAdapter"),
+    "veo": ("core.videogen.adapters.veo_adapter", "VeoAdapter"),
+    "hailuo": ("core.videogen.adapters.hailuo_adapter", "HailuoAdapter"),
 }
+
+
+def _load_adapter_class(module_path: str, class_name: str):
+    module = import_module(module_path)
+    return getattr(module, class_name)
 
 
 class AccountPool:
@@ -73,11 +75,148 @@ class AccountPool:
             count += 1
         return count
 
+    def load_database_accounts(
+        self,
+        rows: list[dict[str, Any] | Any],
+        *,
+        encryption_key: str,
+    ) -> int:
+        """Load DB-shaped rows that store ciphertext in ``credentials_encrypted``."""
+        count = 0
+        for row in rows:
+            try:
+                normalized = self._normalize_database_account(
+                    row,
+                    encryption_key=encryption_key,
+                )
+            except ValueError as exc:
+                acc_id = getattr(row, "id", None)
+                if isinstance(row, dict):
+                    acc_id = row.get("id", acc_id)
+                logger.warning(
+                    "Skipping unusable video-gen account %s: %s",
+                    acc_id or "<unknown>",
+                    exc,
+                )
+                continue
+            if normalized is None:
+                continue
+            self.add_account(normalized)
+            count += 1
+        return count
+
+    @staticmethod
+    def _normalize_database_account(
+        row: dict[str, Any] | Any,
+        *,
+        encryption_key: str,
+    ) -> dict[str, Any] | None:
+        raw = dict(row) if isinstance(row, dict) else {
+            key: getattr(row, key)
+            for key in (
+                "id",
+                "provider",
+                "aggregator",
+                "access_layer",
+                "account_type",
+                "account_name",
+                "credentials_encrypted",
+                "session_data",
+                "session_expires_at",
+                "credit_balance",
+                "credit_unit",
+                "daily_limit",
+                "daily_used",
+                "monthly_limit",
+                "monthly_used",
+                "subscription_plan",
+                "models_available",
+                "quality_tier",
+                "priority",
+                "status",
+                "last_checked_at",
+                "created_at",
+            )
+            if hasattr(row, key)
+        }
+
+        acc_id = str(raw.get("id", ""))
+        if not acc_id:
+            return None
+
+        ciphertext = raw.pop("credentials_encrypted", None)
+        credentials = raw.pop("credentials", None)
+
+        if credentials is None and ciphertext:
+            if not encryption_key:
+                if not AccountPool._has_reusable_session(raw):
+                    raise ValueError("CREDENTIAL_ENCRYPTION_KEY is required to load video-gen accounts")
+            else:
+                credentials = decrypt_credentials(ciphertext, encryption_key)
+
+        if credentials is None:
+            credentials = ""
+
+        raw["id"] = acc_id
+        raw["credentials"] = AccountPool._coerce_credentials(credentials)
+        raw["session_expires_at"] = AccountPool._normalize_session_expiry(
+            raw.get("session_expires_at")
+        )
+        return raw
+
+    @staticmethod
+    def _has_reusable_session(raw: dict[str, Any]) -> bool:
+        session_data = raw.get("session_data")
+        if not isinstance(session_data, dict) or not session_data:
+            return False
+
+        expires_at = AccountPool._normalize_session_expiry(raw.get("session_expires_at"))
+        if expires_at is None:
+            return True
+        return expires_at > datetime.now(timezone.utc).replace(tzinfo=None)
+
+    @staticmethod
+    def _normalize_session_expiry(expires_at: Any) -> datetime | None:
+        if not isinstance(expires_at, datetime):
+            return None
+        if expires_at.tzinfo is None:
+            return expires_at
+        return expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+
+    @staticmethod
+    def _coerce_credentials(credentials: Any) -> str:
+        if isinstance(credentials, str):
+            return credentials
+        if isinstance(credentials, dict):
+            return json.dumps(credentials)
+        return str(credentials)
+
     def add_account(self, account: dict[str, Any]) -> None:
         """Add a single account to the pool."""
         acc_id = str(account.get("id", ""))
         if acc_id:
             self._accounts[acc_id] = account
+            self._hydrate_session(account)
+
+    def _hydrate_session(self, account: dict[str, Any]) -> None:
+        session_data = account.get("session_data")
+        if not isinstance(session_data, dict) or not session_data:
+            return
+
+        acc_id = str(account.get("id", ""))
+        if not acc_id:
+            return
+
+        expires_at = self._normalize_session_expiry(account.get("session_expires_at"))
+        if expires_at is not None:
+            self._session_mgr.set_session(
+                acc_id,
+                session_data,
+                expires_at=expires_at,
+            )
+            return
+
+        self._session_mgr.set_session(acc_id, session_data, ttl_hours=12)
 
     # -- adapter instantiation -----------------------------------------------
 
@@ -108,6 +247,19 @@ class AccountPool:
         acc_id = str(account.get("id", ""))
 
         try:
+            if provider == "flow":
+                parsed_credentials = FlowAdapter.parse_credentials(credentials)
+                if not FlowAdapter.has_runtime_credentials(parsed_credentials):
+                    logger.warning(
+                        "Skipping Flow account %s because it is missing account-scoped runtime credentials",
+                        acc_id,
+                    )
+                    return None
+                return FlowAdapter(
+                    account_id=acc_id,
+                    credentials=parsed_credentials,
+                )
+
             if layer == "playwright":
                 # Parse credentials as email:password
                 creds = self._parse_credentials(credentials)
@@ -121,8 +273,9 @@ class AccountPool:
             if layer in ("api", "oauth"):
                 # API / OAuth use aggregator or direct adapter
                 if aggregator and aggregator in AGGREGATOR_ADAPTERS:
-                    cls = AGGREGATOR_ADAPTERS[aggregator]
-                    if cls == PiAPIAdapter:
+                    module_path, class_name = AGGREGATOR_ADAPTERS[aggregator]
+                    cls = _load_adapter_class(module_path, class_name)
+                    if class_name == "PiAPIAdapter":
                         byoa = account.get("account_type") == "api_byoa"
                         return cls(
                             api_key=credentials, model=model, byoa=byoa
@@ -130,12 +283,17 @@ class AccountPool:
                     return cls(api_key=credentials, model=model)
 
                 if provider in DIRECT_ADAPTERS:
-                    cls = DIRECT_ADAPTERS[provider]
+                    module_path, class_name = DIRECT_ADAPTERS[provider]
+                    cls = _load_adapter_class(module_path, class_name)
                     return cls(api_key=credentials)
 
                 # Fallback: try fal.ai for any provider
                 try:
-                    return FalAdapter(api_key=credentials, model=model)
+                    cls = _load_adapter_class(
+                        "core.videogen.adapters.fal_adapter",
+                        "FalAdapter",
+                    )
+                    return cls(api_key=credentials, model=model)
                 except ValueError:
                     logger.warning("No adapter for %s/%s", provider, aggregator)
                     return None
@@ -163,7 +321,7 @@ class AccountPool:
 
     def get_active_accounts(self) -> list[dict[str, Any]]:
         """Return accounts that are active and not depleted/rate-limited."""
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         results = []
         for acc_id, acc in self._accounts.items():
             if acc.get("status") not in ("active",):
@@ -198,7 +356,7 @@ class AccountPool:
     ) -> None:
         """Mark an account as rate-limited until retry_after."""
         self._rate_limited[account_id] = (
-            datetime.utcnow() + timedelta(seconds=retry_after_seconds)
+            datetime.now(timezone.utc) + timedelta(seconds=retry_after_seconds)
         )
 
     def mark_active(self, account_id: str) -> None:
@@ -213,7 +371,7 @@ class AccountPool:
         if account_id in self._depleted:
             return False
         if account_id in self._rate_limited:
-            if datetime.utcnow() < self._rate_limited[account_id]:
+            if datetime.now(timezone.utc) < self._rate_limited[account_id]:
                 return False
         acc = self._accounts.get(account_id)
         return acc is not None and acc.get("status") in ("active",)

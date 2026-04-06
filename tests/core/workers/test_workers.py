@@ -1,5 +1,7 @@
 """Tests for Celery workers, app config, and scheduler."""
 
+import asyncio
+
 import pytest
 
 from core.workers.celery_app import (
@@ -15,17 +17,22 @@ from core.workers.videogen_worker import (
     VideoGenTask,
     VideoGenTaskResult,
     check_all_credits,
+    edit_content_run_video,
     execute_videogen_task,
+    generate_content_run_video,
 )
 from core.workers.publish_worker import (
     PublishTask,
     PublishTaskResult,
     execute_publish_task,
+    upload_content_run_to_youtube,
 )
 from core.workers.analytics_worker import (
     AnalyticsTaskResult,
     analyze_trends,
+    plan_content_run,
     prune_old_metrics,
+    review_content_run_video,
     run_heartbeat,
     scrape_performance,
 )
@@ -167,6 +174,62 @@ class TestVideoGenWorker:
         result = await check_all_credits()
         assert "no_checker_configured" in result["status"]
 
+    @pytest.mark.asyncio
+    async def test_execute_default_delegates_to_runtime_generator(self, monkeypatch):
+        async def fake_default(task):
+            return {
+                "output_path": "/tmp/runtime.mp4",
+                "model_used": "wan_2.6",
+                "credits_used": 0.25,
+            }
+
+        monkeypatch.setattr(
+            "core.workers.videogen_worker._default_generate_videogen_task",
+            fake_default,
+        )
+
+        task = VideoGenTask(job_id="j1", prompt="A cat")
+        result = await execute_videogen_task(task)
+
+        assert result.success
+        assert result.output_path == "/tmp/runtime.mp4"
+        assert result.model_used == "wan_2.6"
+
+    def test_generate_content_run_video_wrapper(self, monkeypatch):
+        monkeypatch.setattr(
+            "core.workers.videogen_worker._generate_content_run_video_async",
+            lambda run_id: {"run_id": run_id, "status": "generating"},
+        )
+
+        result = generate_content_run_video(11)
+
+        assert result == {"run_id": 11, "status": "generating"}
+
+    def test_generate_content_run_video_wrapper_reuses_async_runtime(self, monkeypatch):
+        async def fake_async(run_id):
+            await asyncio.sleep(0)
+            return {"run_id": run_id, "loop_id": id(asyncio.get_running_loop())}
+
+        monkeypatch.setattr(
+            "core.workers.videogen_worker._generate_content_run_video_async",
+            fake_async,
+        )
+
+        first = generate_content_run_video(11)
+        second = generate_content_run_video(12)
+
+        assert first["loop_id"] == second["loop_id"]
+
+    def test_edit_content_run_video_wrapper(self, monkeypatch):
+        monkeypatch.setattr(
+            "core.workers.videogen_worker._edit_content_run_video_async",
+            lambda run_id: {"run_id": run_id, "status": "editing"},
+        )
+
+        result = edit_content_run_video(22)
+
+        assert result == {"run_id": 22, "status": "editing"}
+
 
 # ===================================================================
 # Publish Worker
@@ -199,10 +262,55 @@ class TestPublishWorker:
 
     @pytest.mark.asyncio
     async def test_execute_default(self):
+        async def fake_default(task):
+            return {"post_id": "yt_j1", "url": "https://www.youtube.com/watch?v=yt_j1"}
+
         task = PublishTask(job_id="j1", video_path="/tmp/v.mp4", platform="youtube")
+        from core.workers import publish_worker
+
+        original = publish_worker._default_publish_task if hasattr(publish_worker, "_default_publish_task") else None
+        publish_worker._default_publish_task = fake_default
         result = await execute_publish_task(task)
+        if original is None:
+            delattr(publish_worker, "_default_publish_task")
+        else:
+            publish_worker._default_publish_task = original
         assert result.success
-        assert result.post_id == "post_j1"
+        assert result.post_id == "yt_j1"
+
+    @pytest.mark.asyncio
+    async def test_execute_default_rejects_unsupported_platform(self):
+        task = PublishTask(job_id="j1", video_path="/tmp/v.mp4", platform="tiktok")
+
+        result = await execute_publish_task(task)
+
+        assert not result.success
+        assert "Unsupported publish platform" in (result.error or "")
+
+    def test_upload_content_run_to_youtube_wrapper(self, monkeypatch):
+        monkeypatch.setattr(
+            "core.workers.publish_worker._upload_content_run_to_youtube_async",
+            lambda run_id: {"run_id": run_id, "status": "uploading"},
+        )
+
+        result = upload_content_run_to_youtube(33)
+
+        assert result == {"run_id": 33, "status": "uploading"}
+
+    def test_upload_content_run_to_youtube_wrapper_reuses_async_runtime(self, monkeypatch):
+        async def fake_async(run_id):
+            await asyncio.sleep(0)
+            return {"run_id": run_id, "loop_id": id(asyncio.get_running_loop())}
+
+        monkeypatch.setattr(
+            "core.workers.publish_worker._upload_content_run_to_youtube_async",
+            fake_async,
+        )
+
+        first = upload_content_run_to_youtube(33)
+        second = upload_content_run_to_youtube(34)
+
+        assert first["loop_id"] == second["loop_id"]
 
 
 # ===================================================================
@@ -310,6 +418,41 @@ class TestAnalyticsWorker:
         result = await prune_old_metrics(prune_fn=failing_prune)
         assert not result.success
 
+    def test_plan_content_run_wrapper(self, monkeypatch):
+        monkeypatch.setattr(
+            "core.workers.analytics_worker._plan_content_run_async",
+            lambda run_id: {"run_id": run_id, "status": "planning"},
+        )
+
+        result = plan_content_run(44)
+
+        assert result == {"run_id": 44, "status": "planning"}
+
+    def test_plan_content_run_wrapper_reuses_async_runtime(self, monkeypatch):
+        async def fake_async(run_id):
+            await asyncio.sleep(0)
+            return {"run_id": run_id, "loop_id": id(asyncio.get_running_loop())}
+
+        monkeypatch.setattr(
+            "core.workers.analytics_worker._plan_content_run_async",
+            fake_async,
+        )
+
+        first = plan_content_run(44)
+        second = plan_content_run(45)
+
+        assert first["loop_id"] == second["loop_id"]
+
+    def test_review_content_run_video_wrapper(self, monkeypatch):
+        monkeypatch.setattr(
+            "core.workers.analytics_worker._review_content_run_video_async",
+            lambda run_id: {"run_id": run_id, "status": "reviewing"},
+        )
+
+        result = review_content_run_video(55)
+
+        assert result == {"run_id": 55, "status": "reviewing"}
+
 
 # ===================================================================
 # Scheduler
@@ -347,3 +490,11 @@ class TestScheduler:
         prune = schedule["prune-old-metrics-daily"]["schedule"]
         assert prune["hour"] == "3"
         assert prune["minute"] == "0"
+
+    def test_schedule_uses_registered_sync_task_names(self):
+        schedule = get_beat_schedule()
+        assert schedule["heartbeat-30min"]["task"] == "core.workers.analytics_worker.run_heartbeat_task"
+        assert schedule["trend-analysis-1h"]["task"] == "core.workers.analytics_worker.analyze_trends_task"
+        assert schedule["performance-scrape-6h"]["task"] == "core.workers.analytics_worker.scrape_performance_task"
+        assert schedule["credit-check-1h"]["task"] == "core.workers.videogen_worker.check_all_credits_task"
+        assert schedule["prune-old-metrics-daily"]["task"] == "core.workers.analytics_worker.prune_old_metrics_task"

@@ -236,16 +236,19 @@ class ConversationHistory:
         max_turns: int = 20,
         summary_threshold: int = 15,
         max_tokens: int = 4000,
+        summarize_fn: Any | None = None,
     ) -> None:
         """
         Args:
             max_turns: Maximum turns to keep in full.
             summary_threshold: When turns exceed this, older ones get summarised.
             max_tokens: Token budget for conversation context.
+            summarize_fn: Optional callable reserved for higher-fidelity summaries.
         """
         self._max_turns = max_turns
         self._summary_threshold = summary_threshold
         self._max_tokens = max_tokens
+        self._summarize_fn = summarize_fn
         self._turns: list[dict[str, str]] = []
         self._summary: str = ""
 

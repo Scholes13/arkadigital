@@ -260,3 +260,21 @@ class TestCheckSufficientCredits:
     def test_playwright_no_limit(self):
         acc = _make_account(access_layer="playwright", daily_limit=None)
         assert self.mgr.check_sufficient_credits(acc, 0) is True
+
+    def test_playwright_with_explicit_credit_balance_respects_estimated_cost(self):
+        acc = _make_account(
+            access_layer="playwright",
+            daily_limit=None,
+            credit_balance=0.0,
+        )
+        assert self.mgr.check_sufficient_credits(acc, 5.0) is False
+
+    def test_standard_budget_treats_tier1_as_premium(self):
+        accounts = [
+            _make_account(id=1, quality_tier="tier1"),
+            _make_account(id=2, quality_tier="budget"),
+        ]
+
+        result = self.mgr.filter_by_budget_mode(accounts, BudgetMode.STANDARD)
+
+        assert [account["id"] for account in result] == [1]

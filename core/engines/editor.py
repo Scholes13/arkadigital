@@ -8,8 +8,10 @@ and build ffmpeg filter graphs programmatically.
 from __future__ import annotations
 
 import asyncio
+import glob
 import logging
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +43,8 @@ class VideoEditor:
     def __init__(self, output_dir: str | None = None) -> None:
         self.output_dir = output_dir or tempfile.mkdtemp(prefix="arka_edit_")
         os.makedirs(self.output_dir, exist_ok=True)
+        self._ffmpeg_bin = self._resolve_binary("ffmpeg")
+        self._ffprobe_bin = self._resolve_binary("ffprobe")
 
     # -- public API ----------------------------------------------------------
 
@@ -70,7 +74,7 @@ class VideoEditor:
         crop_filter = self._build_crop_filter(w, h, aspect, method)
 
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             "-i", input_path,
             "-vf", crop_filter,
             "-c:a", "copy",
@@ -79,6 +83,53 @@ class VideoEditor:
         ]
         await self._run_ffmpeg(cmd)
         return self._build_result(out, [f"crop({aspect}, {method})"])
+
+    async def normalize_vertical(
+        self,
+        input_path: str,
+        output_path: str | None = None,
+        *,
+        aspect: str = "9:16",
+        width: int = 720,
+        height: int = 1280,
+        method: str = "center",
+        fps: int = 30,
+    ) -> EditResult:
+        """Normalize a video into a vertical short baseline.
+
+        Crops the source to the requested aspect ratio, scales it to the
+        target resolution, and enforces a stable output fps.
+        """
+        out = output_path or self._auto_output(input_path, "vertical")
+        probe = await self.probe(input_path)
+        crop_filter = self._build_crop_filter(
+            probe["width"],
+            probe["height"],
+            aspect,
+            method,
+        )
+        filter_chain = f"{crop_filter},scale={width}:{height},fps={fps},format=yuv420p"
+
+        temp_out = out
+        if os.path.abspath(input_path) == os.path.abspath(out):
+            stem = Path(out).stem
+            suffix = Path(out).suffix or ".mp4"
+            temp_out = str(Path(out).with_name(f"{stem}_normalized{suffix}"))
+
+        cmd = [
+            self._ffmpeg_bin, "-y",
+            "-i", input_path,
+            "-vf", filter_chain,
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            temp_out,
+        ]
+        await self._run_ffmpeg(cmd)
+
+        if temp_out != out:
+            os.replace(temp_out, out)
+
+        return self._build_result(out, [f"normalize_vertical({width}x{height})"])
 
     async def add_subtitles(
         self,
@@ -115,7 +166,7 @@ class VideoEditor:
             f"OutlineColour=&H00000000,MarginV={margin_v}'"
         )
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             "-i", input_path,
             "-vf", sub_filter,
             "-c:a", "copy",
@@ -187,7 +238,7 @@ class VideoEditor:
             filter_complex = ";".join(parts)
 
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             *input_args,
             "-filter_complex", filter_complex,
             "-map", "[v]",
@@ -232,7 +283,7 @@ class VideoEditor:
             f"[0:v][wm]overlay={overlay_pos}[v]"
         )
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             "-i", input_path,
             "-i", watermark_path,
             "-filter_complex", filter_complex,
@@ -280,7 +331,7 @@ class VideoEditor:
             f"[a0][a1]amix=inputs=2:duration=first[a]"
         )
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             *input_args,
             "-filter_complex", filter_complex,
             "-map", "0:v",
@@ -321,7 +372,7 @@ class VideoEditor:
         out = output_path or self._auto_output(input_path, "trim")
 
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             "-ss", str(start),
             "-i", input_path,
         ]
@@ -363,7 +414,7 @@ class VideoEditor:
                 f.write(f"file '{safe}'\n")
 
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             "-f", "concat",
             "-safe", "0",
             "-i", list_path,
@@ -380,7 +431,7 @@ class VideoEditor:
         Returns dict with keys: width, height, duration, fps, codec, audio_codec.
         """
         cmd = [
-            "ffprobe",
+            self._ffprobe_bin,
             "-v", "quiet",
             "-print_format", "json",
             "-show_streams",
@@ -499,6 +550,42 @@ class VideoEditor:
         stem = Path(input_path).stem
         return str(Path(self.output_dir) / f"{stem}_{suffix}.mp4")
 
+    @staticmethod
+    def _resolve_binary(name: str) -> str:
+        resolved = shutil.which(name)
+        if resolved:
+            return resolved
+
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        candidates: list[str] = []
+        if local_app_data:
+            candidates.append(
+                os.path.join(local_app_data, "Microsoft", "WinGet", "Links", f"{name}.exe")
+            )
+            candidates.extend(
+                sorted(
+                    glob.glob(
+                        os.path.join(
+                            local_app_data,
+                            "Microsoft",
+                            "WinGet",
+                            "Packages",
+                            "Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe",
+                            "ffmpeg-*-essentials_build",
+                            "bin",
+                            f"{name}.exe",
+                        )
+                    ),
+                    reverse=True,
+                )
+            )
+
+        for candidate in candidates:
+            if os.path.exists(candidate):
+                return candidate
+
+        return name
+
     def _build_result(
         self, output_path: str, filters: list[str]
     ) -> EditResult:
@@ -571,7 +658,7 @@ class VideoEditor:
             seek = 0.0
 
         cmd = [
-            "ffmpeg", "-y",
+            self._ffmpeg_bin, "-y",
             "-ss", str(seek),
             "-i", input_path,
             "-frames:v", "1",

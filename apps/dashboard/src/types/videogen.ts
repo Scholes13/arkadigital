@@ -1,6 +1,6 @@
-export type VideoGenProvider = "kling" | "sora" | "veo" | "pika" | "runway" | "luma" | "seedance" | "wan" | "hailuo";
-export type AccessLayer = "api" | "oauth" | "playwright";
-export type AccountType = "api_key" | "api_ppu" | "api_byoa" | "oauth_sub" | "playwright_free" | "playwright_paid";
+export type VideoGenProvider = "flow";
+export type AccessLayer = "playwright";
+export type AccountType = "playwright_free" | "playwright_paid";
 export type QualityTier = "premium" | "standard" | "budget";
 
 export interface VideoGenAccount {

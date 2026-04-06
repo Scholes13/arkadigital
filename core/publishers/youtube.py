@@ -8,9 +8,14 @@ All API calls are isolated in static methods for easy mocking in tests.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
+
+from google.auth.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 
 from core.publishers.base import (
     BasePublisher,
@@ -32,14 +37,16 @@ class YouTubePublisher(BasePublisher):
     def __init__(
         self,
         api_key: str | None = None,
-        oauth_credentials: dict[str, Any] | None = None,
+        oauth_credentials: Credentials | None = None,
         upload_fn: Any | None = None,
         status_fn: Any | None = None,
         delete_fn: Any | None = None,
         metrics_fn: Any | None = None,
     ) -> None:
         self._api_key = api_key or os.getenv("YOUTUBE_API_KEY", "")
-        self._oauth = oauth_credentials or {}
+        if oauth_credentials is not None and not isinstance(oauth_credentials, Credentials):
+            raise TypeError("oauth_credentials must be a google.auth Credentials instance")
+        self._oauth = oauth_credentials
         # Injectable functions for testability
         self._upload_fn = upload_fn or self._default_upload
         self._status_fn = status_fn or self._default_status
@@ -104,7 +111,8 @@ class YouTubePublisher(BasePublisher):
     async def check_status(self, post_id: str) -> PublishStatus:
         """Check if a YouTube video is live and processing complete."""
         try:
-            result = await self._status_fn(post_id, self._api_key)
+            auth = self._oauth or self._api_key
+            result = await self._status_fn(post_id, auth)
             status = result.get("status", {})
             upload_status = status.get("uploadStatus", "")
 
@@ -132,7 +140,8 @@ class YouTubePublisher(BasePublisher):
     async def get_metrics(self, post_id: str) -> PostMetrics:
         """Retrieve YouTube video metrics via Data API v3."""
         try:
-            data = await self._metrics_fn(post_id, self._api_key)
+            auth = self._oauth or self._api_key
+            data = await self._metrics_fn(post_id, auth)
             stats = data.get("statistics", {})
             metrics = PostMetrics(
                 views=int(stats.get("viewCount", 0)),
@@ -152,18 +161,63 @@ class YouTubePublisher(BasePublisher):
     async def _default_upload(
         video_path: str,
         body: dict,
-        credentials: dict,
+        credentials: Any,
     ) -> dict[str, Any]:
-        raise NotImplementedError("YouTube upload requires configured OAuth")
+        service = build(
+            "youtube",
+            "v3",
+            credentials=credentials,
+            cache_discovery=False,
+        )
+        media = MediaFileUpload(video_path, resumable=True)
+        request = service.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=media,
+        )
+        return await asyncio.to_thread(request.execute)
 
     @staticmethod
-    async def _default_status(post_id: str, api_key: str) -> dict[str, Any]:
-        raise NotImplementedError("YouTube status check requires API key")
+    async def _default_status(post_id: str, auth: Any) -> dict[str, Any]:
+        service = build(
+            "youtube",
+            "v3",
+            credentials=auth if auth else None,
+            developerKey=auth if isinstance(auth, str) and auth else None,
+            cache_discovery=False,
+        )
+        response = service.videos().list(
+            part="status",
+            id=post_id,
+        )
+        response = await asyncio.to_thread(response.execute)
+        items = response.get("items", [])
+        return items[0] if items else {"status": {"uploadStatus": "failed"}}
 
     @staticmethod
-    async def _default_delete(post_id: str, credentials: dict) -> None:
-        raise NotImplementedError("YouTube delete requires configured OAuth")
+    async def _default_delete(post_id: str, credentials: Any) -> None:
+        service = build(
+            "youtube",
+            "v3",
+            credentials=credentials,
+            cache_discovery=False,
+        )
+        request = service.videos().delete(id=post_id)
+        await asyncio.to_thread(request.execute)
 
     @staticmethod
-    async def _default_metrics(post_id: str, api_key: str) -> dict[str, Any]:
-        raise NotImplementedError("YouTube metrics requires API key")
+    async def _default_metrics(post_id: str, auth: Any) -> dict[str, Any]:
+        service = build(
+            "youtube",
+            "v3",
+            credentials=auth if auth else None,
+            developerKey=auth if isinstance(auth, str) and auth else None,
+            cache_discovery=False,
+        )
+        response = service.videos().list(
+            part="statistics",
+            id=post_id,
+        )
+        response = await asyncio.to_thread(response.execute)
+        items = response.get("items", [])
+        return items[0] if items else {"statistics": {}}

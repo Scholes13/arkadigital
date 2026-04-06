@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     MINIO_ACCESS_KEY: str = "minioadmin"
     MINIO_SECRET_KEY: str = "minioadmin"
     MINIO_BUCKET: str = "arka-media"
+    PIPELINE_SHARED_ROOT: str = "/var/arka_pipeline"
 
     # LLM
     OPENAI_API_KEY: str = ""

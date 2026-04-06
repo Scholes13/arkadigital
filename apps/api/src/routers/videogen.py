@@ -15,16 +15,23 @@ from shared.encryption import encrypt_credentials
 router = APIRouter()
 
 
+async def _get_flow_account_or_404(db: AsyncSession, account_id: int) -> VideoGenAccount:
+    account = await db.get(VideoGenAccount, account_id)
+    if not account or account.provider != "flow":
+        raise HTTPException(status_code=404, detail="VideoGen account not found")
+    return account
+
+
 @router.post("/accounts", response_model=VideoGenAccountResponse, status_code=201)
 async def create_videogen_account(
     payload: VideoGenAccountCreate,
     db: AsyncSession = Depends(get_db),
 ):
     account = VideoGenAccount(
-        provider=payload.provider.value,
+        provider=payload.provider,
         aggregator=payload.aggregator,
-        access_layer=payload.access_layer.value,
-        account_type=payload.account_type.value,
+        access_layer=payload.access_layer,
+        account_type=payload.account_type,
         account_name=payload.account_name,
         credentials_encrypted=encrypt_credentials(
             payload.credentials, settings.CREDENTIAL_ENCRYPTION_KEY
@@ -44,7 +51,9 @@ async def create_videogen_account(
 
 @router.get("/accounts", response_model=list[VideoGenAccountResponse])
 async def list_videogen_accounts(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(VideoGenAccount))
+    result = await db.execute(
+        select(VideoGenAccount).where(VideoGenAccount.provider == "flow")
+    )
     return result.scalars().all()
 
 
@@ -53,9 +62,7 @@ async def get_videogen_account(
     account_id: int,
     db: AsyncSession = Depends(get_db),
 ):
-    account = await db.get(VideoGenAccount, account_id)
-    if not account:
-        raise HTTPException(status_code=404, detail="VideoGen account not found")
+    account = await _get_flow_account_or_404(db, account_id)
     return account
 
 
@@ -65,9 +72,7 @@ async def update_videogen_account(
     payload: VideoGenAccountUpdate,
     db: AsyncSession = Depends(get_db),
 ):
-    account = await db.get(VideoGenAccount, account_id)
-    if not account:
-        raise HTTPException(status_code=404, detail="VideoGen account not found")
+    account = await _get_flow_account_or_404(db, account_id)
 
     update_data = payload.model_dump(exclude_unset=True)
     if "credentials" in update_data:
@@ -90,9 +95,7 @@ async def delete_videogen_account(
     account_id: int,
     db: AsyncSession = Depends(get_db),
 ):
-    account = await db.get(VideoGenAccount, account_id)
-    if not account:
-        raise HTTPException(status_code=404, detail="VideoGen account not found")
+    account = await _get_flow_account_or_404(db, account_id)
     await db.delete(account)
     await db.commit()
 
@@ -102,9 +105,7 @@ async def get_videogen_credits(
     account_id: int,
     db: AsyncSession = Depends(get_db),
 ):
-    account = await db.get(VideoGenAccount, account_id)
-    if not account:
-        raise HTTPException(status_code=404, detail="VideoGen account not found")
+    account = await _get_flow_account_or_404(db, account_id)
     return {
         "account_id": account.id,
         "credit_balance": account.credit_balance,

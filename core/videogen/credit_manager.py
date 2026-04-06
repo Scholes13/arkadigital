@@ -185,23 +185,33 @@ class CreditManager:
         budget_mode: BudgetMode,
     ) -> list[dict[str, Any]]:
         """Filter accounts based on budget mode."""
+        def _normalized_tier(account: dict[str, Any]) -> str:
+            tier = str(account.get("quality_tier") or "").strip().lower()
+            if tier == "tier1":
+                return "premium"
+            return tier
+
         if budget_mode == BudgetMode.FREE:
             return [
                 a for a in accounts
                 if a.get("access_layer") in ("oauth", "playwright")
             ]
         elif budget_mode == BudgetMode.BUDGET:
-            return [a for a in accounts if a.get("quality_tier") in ("budget", "standard")]
+            return [a for a in accounts if _normalized_tier(a) in ("budget", "standard")]
         elif budget_mode == BudgetMode.STANDARD:
-            return [a for a in accounts if a.get("quality_tier") in ("standard", "premium")]
+            return [a for a in accounts if _normalized_tier(a) in ("standard", "premium")]
         else:  # PREMIUM
-            return [a for a in accounts if a.get("quality_tier") == "premium"]
+            return [a for a in accounts if _normalized_tier(a) == "premium"]
 
     def check_sufficient_credits(
         self, account: dict[str, Any], estimated_cost: float
     ) -> bool:
         """Check if an account has enough credits for the estimated cost."""
         layer = account.get("access_layer", "api")
+        balance = account.get("credit_balance")
+
+        if isinstance(balance, (int, float)) and estimated_cost > 0:
+            return float(balance) >= float(estimated_cost)
 
         if layer == "playwright":
             # Free tier — check daily limit
@@ -221,4 +231,4 @@ class CreditManager:
 
         # API — check balance
         balance = account.get("credit_balance", 0)
-        return balance >= estimated_cost
+        return float(balance or 0) >= float(estimated_cost)

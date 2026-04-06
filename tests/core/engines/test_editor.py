@@ -40,6 +40,47 @@ class TestVideoEditorInit:
         editor = VideoEditor(output_dir=str(tmp_path / "edits"))
         assert os.path.exists(editor.output_dir)
 
+    def test_resolve_binary_prefers_path_lookup(self, tmp_path):
+        with patch("core.engines.editor.shutil.which", return_value="/usr/bin/ffmpeg"):
+            resolved = VideoEditor._resolve_binary("ffmpeg")
+
+        assert resolved == "/usr/bin/ffmpeg"
+
+    def test_resolve_binary_falls_back_to_winget_links_on_windows(self, monkeypatch):
+        monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Administrator\AppData\Local")
+
+        def _fake_exists(path: str) -> bool:
+            normalized = path.replace("/", "\\")
+            return normalized == (
+                r"C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links\ffprobe.exe"
+            )
+
+        with patch("core.engines.editor.shutil.which", return_value=None), patch(
+            "core.engines.editor.os.path.exists",
+            side_effect=_fake_exists,
+        ):
+            resolved = VideoEditor._resolve_binary("ffprobe")
+
+        assert resolved == r"C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links\ffprobe.exe"
+
+    def test_resolve_binary_uses_latest_winget_package_match(self, monkeypatch):
+        monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Administrator\AppData\Local")
+        matches = [
+            r"C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.0-essentials_build\bin\ffmpeg.exe",
+            r"C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.2-essentials_build\bin\ffmpeg.exe",
+        ]
+
+        with patch("core.engines.editor.shutil.which", return_value=None), patch(
+            "core.engines.editor.glob.glob",
+            return_value=matches,
+        ), patch(
+            "core.engines.editor.os.path.exists",
+            side_effect=lambda path: path in matches,
+        ):
+            resolved = VideoEditor._resolve_binary("ffmpeg")
+
+        assert resolved.endswith(r"ffmpeg-8.2-essentials_build\bin\ffmpeg.exe")
+
 
 # ---------------------------------------------------------------------------
 # Crop filter builder
@@ -249,6 +290,36 @@ class TestCropVertical:
         assert "-vf" in captured_cmd
         vf_idx = captured_cmd.index("-vf")
         assert "crop=" in captured_cmd[vf_idx + 1]
+
+
+class TestNormalizeVertical:
+    @pytest.mark.asyncio
+    async def test_normalize_vertical_builds_crop_scale_command(self, tmp_path):
+        editor = VideoEditor(output_dir=str(tmp_path))
+        captured_cmd = []
+
+        async def mock_ffmpeg(cmd):
+            captured_cmd.extend(cmd)
+            out_path = cmd[-1]
+            with open(out_path, "wb") as f:
+                f.write(b"\x00")
+
+        with patch.object(
+            editor,
+            "probe",
+            new_callable=AsyncMock,
+            return_value={"width": 1280, "height": 720},
+        ):
+            with patch.object(editor, "_run_ffmpeg", side_effect=mock_ffmpeg):
+                result = await editor.normalize_vertical("/tmp/in.mp4")
+
+        assert isinstance(result, EditResult)
+        assert "normalize_vertical" in result.filters_applied[0]
+        assert "-vf" in captured_cmd
+        vf_idx = captured_cmd.index("-vf")
+        assert "crop=" in captured_cmd[vf_idx + 1]
+        assert "scale=720:1280" in captured_cmd[vf_idx + 1]
+        assert "fps=30" in captured_cmd[vf_idx + 1]
 
 
 class TestAddSubtitles:

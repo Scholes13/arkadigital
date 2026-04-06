@@ -25,6 +25,7 @@ class Niche(Base):
 
     accounts = relationship("Account", back_populates="niche")
     jobs = relationship("Job", back_populates="niche")
+    content_runs = relationship("ContentRun", back_populates="niche")
     playbooks = relationship("NichePlaybook", back_populates="niche")
     trending = relationship("Trending", back_populates="niche")
 

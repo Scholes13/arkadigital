@@ -23,7 +23,7 @@ class OpenAIOAuthFlow:
         self.email = email
         self.password = password
 
-    async def login(self, page, login_url: str = "https://sora.com") -> dict[str, Any]:
+    async def login(self, page, login_url: str = "https://sora.chatgpt.com/library") -> dict[str, Any]:
         """Perform OpenAI login on the given Playwright page.
 
         Parameters
@@ -38,7 +38,11 @@ class OpenAIOAuthFlow:
         dict
             Session data with cookies and token info.
         """
-        await page.goto(login_url, wait_until="networkidle")
+        await page.goto(
+            login_url,
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
 
         # Click Log in button
         login_btn = page.locator(
@@ -62,7 +66,10 @@ class OpenAIOAuthFlow:
         await page.wait_for_timeout(3000)
 
         # Wait for redirect back to sora.com
-        await page.wait_for_url("**/sora.com/**", timeout=30000)
+        await page.wait_for_url(
+            lambda url: "sora.com" in str(url) or "sora.chatgpt.com" in str(url),
+            timeout=30000,
+        )
 
         cookies = await page.context.cookies()
         storage_state = await page.context.storage_state()

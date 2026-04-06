@@ -28,6 +28,7 @@ class Account(Base):
     niche = relationship("Niche", back_populates="accounts")
     post_metrics = relationship("PostMetric", back_populates="account")
     jobs = relationship("Job", back_populates="account")
+    content_runs = relationship("ContentRun", back_populates="account")
 
     def __repr__(self) -> str:
         return f"<Account(id={self.id}, platform={self.platform!r}, username={self.username!r})>"
