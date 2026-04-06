@@ -25,6 +25,58 @@
 
 ## Active Tasks
 
+### 2026-04-06 - Flow short runner stabilization for branch consolidation
+- Status: in_progress
+- Owner: PM Agent
+- Delegates: `@coder_backend`, `@reviewer`
+- Scope:
+  - restore `core/agent/flow_short_runner.py` from placeholder prompt-file output to real generated-video orchestration,
+  - preserve the existing prompt-based `EducationalShortsAgent` call path while reopening the richer chaining contract needed by restoration salvage work,
+  - prevent persisted `production.json` artifacts from drifting away from the legacy segment key shape during the runner contract expansion.
+- Risks:
+  - the restored runner now depends on OpenCV and ffmpeg/imageio-ffmpeg fallback behavior, so agent environments without those libraries may fail earlier than the old stub,
+  - segment serialization could silently drift if callers keep relying on `dataclasses.asdict(...)` against renamed fields,
+  - the broader restoration branch still requires selective salvage; this pass only stabilizes the shared runner seam.
+- Verification:
+  - `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_educational_shorts_agent.py -q`
+  - result: `16 passed`
+  - `pytest tests/core/agent -q`
+  - result: `372 passed, 4 unrelated pre-existing warnings in test_memory.py and context_window.py`
+- Notes:
+  - `tests/core/agent/test_flow_short_runner.py` reproduces the original regression and now covers real `.mp4` segment outputs, t2v->i2v chaining, last-frame extraction, final composition, prompt-path compatibility, and explicit rejection of empty `segments=[]`,
+  - reviewer found a serialization drift risk in `EducationalShortsAgent`; this pass fixes it by explicitly serializing segment payloads back to legacy `output_path` and `duration_seconds` keys before writing `production.json`,
+  - follow-up review found an empty-segment contract mismatch in the restoration lane and an audio-drop risk during ffmpeg speed adjustment; both are now covered by regression tests and the latest `tests/core/agent` pass has increased to `405 passed, 2 unrelated pre-existing warnings`.
+
+### 2026-04-06 - Restoration timelapse salvage for stable consolidation
+- Status: completed
+- Owner: PM Agent
+- Delegates: `@coder_backend`, `@reviewer`
+- Scope:
+  - restore the unique restoration timelapse agent, scorer, schema, CLI, and agent-facing docs from `codex/restoration-timelapse-engine-clean`,
+  - keep the current runner and educational lane as the base instead of merging the stale branch wholesale,
+  - expose the restored restoration types through `core.agent` so the feature slice is consumable from the shared agent package again.
+- Risks:
+  - the restored slice still depends on the repaired `FlowShortRunner` contract, so future runner changes must preserve `ShortSegmentSpec` and chained generation semantics,
+  - restoration coverage is strong at the unit/CLI layer, but there is still no live provider smoke for this restored lane in the current worktree,
+  - branch consolidation is not complete until this salvage branch is intentionally merged back into the chosen stable line.
+- Verification:
+  - `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_educational_shorts_agent.py -q`
+  - result: `16 passed`
+  - `pytest tests/core/agent/test_restoration_timelapse_agent.py tests/core/agent/test_restoration_timelapse_scorer.py tests/core/agent/test_run_restoration_timelapse_agent.py -q`
+  - result: `31 passed`
+  - `pytest tests/core/agent -q`
+  - result: `403 passed, 2 unrelated pre-existing warnings`
+  - `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_restoration_timelapse_agent.py -q`
+  - result: `35 passed`
+  - `pytest tests/core/agent -q`
+  - result: `405 passed, 2 unrelated pre-existing warnings`
+- Notes:
+  - the salvage intentionally ports only the restoration-specific slice plus supporting docs, leaving newer autopilot and pipeline code on the current branch untouched,
+  - `core/agent/__init__.py` now re-exports the restoration agent, schema objects, scorer, vocabulary, and `ShortSegmentSpec` so package-level imports match the restored surface area,
+  - empty `beat_sheet.phases` payloads from the planning brain now fail over to the existing fallback package instead of reaching the runner with `segments=[]`,
+  - ffmpeg timing adjustment now attempts to preserve native audio cues with an `atempo` chain before falling back to muted video-only output if the source media does not support the audio path,
+  - the previous blocker branch `codex/restoration-timelapse-engine-clean` no longer holds unique runtime code that is absent from this salvage branch.
+
 ### 2026-04-02 - Arka Autopilot V1 implementation
 - Status: in_progress
 - Owner: PM Agent

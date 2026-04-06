@@ -179,6 +179,49 @@ async def test_educational_shorts_agent_runs_end_to_end_in_dry_run(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_educational_shorts_agent_persists_legacy_segment_keys(tmp_path: Path) -> None:
+    from core.agent.educational_shorts_agent import EducationalShortsAgent
+    from core.agent.flow_short_runner import ShortRunResult, ShortSegmentResult
+
+    class _SegmentedRunner:
+        async def run(self, title: str, prompts: list[str]):
+            out = tmp_path / "segmented_final.mp4"
+            out.write_bytes(b"video")
+            return ShortRunResult(
+                title=title,
+                project_id="proj_segmented",
+                final_video_path=str(out),
+                segments=[
+                    ShortSegmentResult(
+                        index=0,
+                        mode="t2v",
+                        prompt="Prompt 1",
+                        video_path=str(tmp_path / "segment_01.mp4"),
+                        actual_duration_seconds=5.0,
+                    )
+                ],
+            )
+
+    agent = EducationalShortsAgent(
+        fact_source=_FakeFactSource(),
+        brain=_FakeBrain(),
+        short_runner=_SegmentedRunner(),
+        output_dir=tmp_path,
+    )
+
+    result = await agent.run(subniche="world-facts", dry_run_publish=True)
+
+    production_path = Path(result.artifacts_dir, "production.json")
+    payload = json.loads(production_path.read_text(encoding="utf-8"))
+
+    assert payload["segments"][0]["output_path"].endswith("segment_01.mp4")
+    assert payload["segments"][0]["duration_seconds"] == 5.0
+    assert "video_path" not in payload["segments"][0]
+    assert "project_id" in payload
+    assert "final_video_path" in payload
+
+
+@pytest.mark.asyncio
 async def test_educational_shorts_agent_blocks_duplicate_topic(tmp_path: Path) -> None:
     from core.agent.educational_shorts_agent import EducationalShortsAgent, DuplicateTopicError
 
