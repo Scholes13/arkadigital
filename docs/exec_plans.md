@@ -25,6 +25,333 @@
 
 ## Active Tasks
 
+### 2026-04-06 - Flow short runner stabilization for branch consolidation
+- Status: in_progress
+- Owner: PM Agent
+- Delegates: `@coder_backend`, `@reviewer`
+- Scope:
+  - restore `core/agent/flow_short_runner.py` from placeholder prompt-file output to real generated-video orchestration,
+  - preserve the existing prompt-based `EducationalShortsAgent` call path while reopening the richer chaining contract needed by restoration salvage work,
+  - prevent persisted `production.json` artifacts from drifting away from the legacy segment key shape during the runner contract expansion.
+- Risks:
+  - the restored runner now depends on OpenCV and ffmpeg/imageio-ffmpeg fallback behavior, so agent environments without those libraries may fail earlier than the old stub,
+  - segment serialization could silently drift if callers keep relying on `dataclasses.asdict(...)` against renamed fields,
+  - the broader restoration branch still requires selective salvage; this pass only stabilizes the shared runner seam.
+- Verification:
+  - `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_educational_shorts_agent.py -q`
+  - result: `16 passed`
+  - `pytest tests/core/agent -q`
+  - result: `372 passed, 4 unrelated pre-existing warnings in test_memory.py and context_window.py`
+- Notes:
+  - `tests/core/agent/test_flow_short_runner.py` reproduces the original regression and now covers real `.mp4` segment outputs, t2v->i2v chaining, last-frame extraction, final composition, prompt-path compatibility, and explicit rejection of empty `segments=[]`,
+  - reviewer found a serialization drift risk in `EducationalShortsAgent`; this pass fixes it by explicitly serializing segment payloads back to legacy `output_path` and `duration_seconds` keys before writing `production.json`,
+  - follow-up review found an empty-segment contract mismatch in the restoration lane and an audio-drop risk during ffmpeg speed adjustment; both are now covered by regression tests and the latest `tests/core/agent` pass has increased to `405 passed, 2 unrelated pre-existing warnings`.
+
+### 2026-04-06 - Restoration timelapse salvage for stable consolidation
+- Status: completed
+- Owner: PM Agent
+- Delegates: `@coder_backend`, `@reviewer`
+- Scope:
+  - restore the unique restoration timelapse agent, scorer, schema, CLI, and agent-facing docs from `codex/restoration-timelapse-engine-clean`,
+  - keep the current runner and educational lane as the base instead of merging the stale branch wholesale,
+  - expose the restored restoration types through `core.agent` so the feature slice is consumable from the shared agent package again.
+- Risks:
+  - the restored slice still depends on the repaired `FlowShortRunner` contract, so future runner changes must preserve `ShortSegmentSpec` and chained generation semantics,
+  - restoration coverage is strong at the unit/CLI layer, but there is still no live provider smoke for this restored lane in the current worktree,
+  - branch consolidation is not complete until this salvage branch is intentionally merged back into the chosen stable line.
+- Verification:
+  - `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_educational_shorts_agent.py -q`
+  - result: `16 passed`
+  - `pytest tests/core/agent/test_restoration_timelapse_agent.py tests/core/agent/test_restoration_timelapse_scorer.py tests/core/agent/test_run_restoration_timelapse_agent.py -q`
+  - result: `31 passed`
+  - `pytest tests/core/agent -q`
+  - result: `403 passed, 2 unrelated pre-existing warnings`
+  - `pytest tests/core/agent/test_flow_short_runner.py tests/core/agent/test_restoration_timelapse_agent.py -q`
+  - result: `35 passed`
+  - `pytest tests/core/agent -q`
+  - result: `405 passed, 2 unrelated pre-existing warnings`
+- Notes:
+  - the salvage intentionally ports only the restoration-specific slice plus supporting docs, leaving newer autopilot and pipeline code on the current branch untouched,
+  - `core/agent/__init__.py` now re-exports the restoration agent, schema objects, scorer, vocabulary, and `ShortSegmentSpec` so package-level imports match the restored surface area,
+  - empty `beat_sheet.phases` payloads from the planning brain now fail over to the existing fallback package instead of reaching the runner with `segments=[]`,
+  - ffmpeg timing adjustment now attempts to preserve native audio cues with an `atempo` chain before falling back to muted video-only output if the source media does not support the audio path,
+  - the previous blocker branch `codex/restoration-timelapse-engine-clean` no longer holds unique runtime code that is absent from this salvage branch.
+
+### 2026-04-02 - Arka Autopilot V1 implementation
+- Status: in_progress
+- Owner: PM Agent
+- Delegates: `@coder_backend`, `@reviewer`, `@qa`
+- Scope:
+  - turn the approved Autopilot V1 spec and plan into the first executable backend lane,
+  - close runtime blockers on the autopilot path,
+  - add the `content_runs` control plane and planning-stage execution contract,
+  - begin wiring workers so `content_runs` progress through real stage transitions instead of placeholder-only status flips.
+- Risks:
+  - the worktree already contains broad uncommitted changes, so edits must stay narrowly scoped and avoid trampling adjacent user work,
+  - planning outputs need a stable typed contract before later generate/edit/upload stages can be wired safely,
+  - YouTube and provider credentials remain sensitive, so this phase must avoid introducing token persistence drift or unsafe defaults.
+- Verification:
+  - run focused pytest suites for new `content_runs`, planning-service, and worker-transition behavior,
+  - review the changed files against `docs/coding_standards.json` before presenting milestones,
+  - route the multi-file backend implementation through reviewer and QA checks before calling the lane complete.
+- Notes:
+  - runtime blockers on the autopilot lane are closed (`redis_bridge`, `job_events`, compatibility shims, content-run control plane),
+  - planning, generation, edit, review, and publish workers now have persisted stage transitions for the narrow generated-short YouTube lane,
+  - current happy path is covered by mocked integration at `tests/integration/test_autopilot_v1_pipeline.py`,
+  - live generated-video trials are being narrowed to a Flow-only lane so provider/runtime debugging can focus on one real path instead of deprecated mixed-provider fallbacks,
+  - this pass adds a dedicated `FlowAdapter`, Flow-only candidate filtering for the generated-short lane, a Flow CDP launcher helper script, and backend schema support for `provider="flow"`,
+  - focused verification for the Flow-only pivot:
+    - `.\.venv\Scripts\python.exe -m pytest tests/api/routers/test_videogen.py tests/core/videogen/test_router.py tests/core/videogen/test_account_pool.py tests/core/videogen/adapters/test_flow_adapter.py tests/core/workers/test_content_run_generation_worker.py tests/core/pipeline/test_planning_service.py tests/core/videogen/test_scene_chain.py -q`
+    - result: `97 passed`
+    - `.\.venv\Scripts\python.exe -m pytest tests/integration/test_autopilot_v1_pipeline.py -q`
+    - result: `2 passed`
+  - latest broad verification command:
+    - `.\.venv\Scripts\python.exe -m pytest tests/api/routers/test_main_bootstrap.py tests/api/routers/test_jobs.py tests/api/routers/test_content_runs.py tests/api/services/test_content_runs.py tests/api/websocket/test_redis_bridge.py tests/core/pipeline/test_state_machine.py tests/core/pipeline/test_planning_service.py tests/core/pipeline/test_edit_service.py tests/core/pipeline/test_review_service.py tests/core/pipeline/test_youtube_credentials.py tests/core/videogen/test_account_pool.py tests/core/videogen/test_router.py tests/core/videogen/test_scene_chain.py tests/core/publishers/test_publishers.py tests/core/workers/test_content_run_planning_worker.py tests/core/workers/test_content_run_generation_worker.py tests/core/workers/test_content_run_edit_worker.py tests/core/workers/test_content_run_review_worker.py tests/core/workers/test_content_run_publish_worker.py tests/core/workers/test_workers.py tests/core/workers/test_celery_routes.py tests/core/agent/test_educational_shorts_agent.py tests/integration/test_autopilot_v1_pipeline.py -q`
+    - result: `221 passed`
+  - reviewer follow-up fixes applied in this pass:
+    - automatic stage chaining via `core/workers/content_run_dispatch.py`,
+    - `needs_revision` now requeues generation instead of becoming a dead-end,
+    - blocking YouTube credential refresh and google-api-client execute calls moved onto worker threads with `asyncio.to_thread`,
+    - review stage no longer penalizes missing transcript when transcript generation has not run,
+    - edit stage now routes to the `clip` queue instead of competing with generation on `videogen`,
+    - content-run workers now short-circuit duplicate deliveries with explicit `noop` responses once stage outputs already exist,
+    - enqueue failures now fail the run explicitly instead of leaving it stranded in `queued_*`,
+    - beat schedule entries now target registered sync Celery task wrappers for heartbeat, trends, scrape, prune, and credit checks.
+  - remaining gap to claim production-ready end-to-end:
+    - live provider generation path still depends on real configured `videogen_accounts`,
+    - live YouTube upload still requires valid encrypted OAuth payloads in `accounts`,
+    - smoke-path orchestration with real provider + real YouTube account is not yet executed in this worktree.
+  - live restoration smoke on 2026-04-03 proved `plan -> generate -> edit` can reach a real Flow-backed MP4, but also exposed that the generated-short lane is still structurally single-segment in worker logic even though planning already emits multiple segment prompts.
+  - a follow-up design has been written at `docs/superpowers/specs/2026-04-03-flow-multisegment-chain-design.md` to upgrade the live lane to full multi-segment chaining, composition, and OpenCV-assisted edit preparation before review/upload.
+  - reviewer feedback on the multi-segment design surfaced four blockers: final-asset ownership ambiguity, unsafe manifest storage inside strict JSON contracts, missing per-segment duration support in `SceneChainPipeline`, and missing fail-fast semantics for the live Flow lane. The design and plan were updated to make generation own raw segment persistence plus `generated/chain_manifest.json`, make edit own the first publish-ready `final.mp4`, keep typed planner/review contracts unchanged, and require per-segment durations plus stop-on-first-error behavior in the chain pipeline.
+  - implementation has started for that design:
+    - `core.videogen.scene_chain.SceneChainPipeline.generate_chained(...)` now accepts richer prompt segment objects, preserves per-segment durations, and supports `stop_on_first_error=True`,
+    - `core.workers.videogen_worker` now passes every planned segment into the live Flow generation path, propagates segment metadata through task execution, and persists generated segment assets plus `chain_manifest.json`,
+    - `core.pipeline.edit_service.EditService` now owns manifest-based composition via `run_id`, resolving generated-chain metadata into a composed final output before thumbnail extraction,
+    - edit-stage worker calls now pass `run_id` into the edit service so the generated manifest can be resolved without widening DB schema yet.
+  - focused verification for the multi-segment generation/composition pass:
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\core\pipeline\test_edit_service.py tests\core\workers\test_content_run_edit_worker.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `47 passed`
+    - `.\.venv\Scripts\python.exe -m pytest tests\api\routers\test_content_runs.py tests\api\services\test_content_runs.py tests\core\pipeline\test_planning_service.py tests\core\pipeline\test_review_service.py tests\core\workers\test_celery_routes.py tests\core\workers\test_workers.py -q`
+    - result: `57 passed`
+    - `docker compose config`
+    - result: PASS
+  - 2026-04-03 follow-up hardening closed two live-lane gaps:
+    - `core.pipeline.edit_service.EditService` now normalizes composed outputs to a `720x1280` vertical-short baseline before review, preventing stitched `final.mp4` assets from re-entering regenerate loops solely because they stayed landscape after composition,
+    - `core.videogen.adapters.flow_adapter.FlowAdapter.generate()` now preflights Flow AI credits and fails fast with an explicit insufficient-credit error instead of surfacing a misleading “Could not find generate button” when Flow hides the submit action because credits are exhausted.
+  - focused verification for the vertical-normalization + Flow credit-guard pass:
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\engines\test_editor.py tests\core\pipeline\test_edit_service.py -q`
+    - result: `28 passed`
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\adapters\test_flow_adapter.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `44 passed`
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\pipeline\test_edit_service.py tests\core\workers\test_content_run_edit_worker.py tests\core\workers\test_content_run_review_worker.py -q`
+    - result: `14 passed`
+  - latest live evidence on the restorasi lane:
+    - run `9` reached real `generated/seg*.mp4`, composed `edited/final.mp4`, and `edited/thumbnail.png`, confirming multi-segment Flow generation plus manifest-based edit composition work end to end before provider-state issues intervene,
+    - probing `/var/arka_pipeline/run_9/edited/final.mp4` before the edit fix showed `1280x720`, confirming the review loop was correctly rejecting a landscape final asset,
+    - after the Flow credit-guard fix, run `11` now fails immediately with `segment_0: Insufficient AI credits for Flow generation: 0 available, 20 required`, matching the live Flow UI state where no generate action is exposed because the account has `0` AI credits.
+  - current approved follow-up for live Flow account control:
+    - move from the legacy single-profile launcher to a generic multi-profile Flow launcher so each live account maps to one browser profile plus one CDP port,
+    - tighten `FlowAdapter` runtime isolation so account-backed Flow runs do not silently fall back to global `FLOW_PLAYWRIGHT_CDP_URL` or `FLOW_ACCESS_TOKEN` and accidentally share the same browser session,
+    - make the backend skip Flow accounts that are active in the database but missing account-scoped runtime credentials, so fallback between multiple Flow accounts is explicit and predictable.
+  - implementation for multi-account Flow control is now in place:
+    - `scripts/start_chrome_cdp_flow_profile.ps1` launches an isolated Flow browser profile from a caller-supplied profile name and port, and prints a ready-to-store credentials JSON payload,
+    - `scripts/start_chrome_cdp_flow_dedicated.ps1` now delegates to the generic launcher for backward compatibility,
+    - `core.videogen.flow_profiles` now provides a canonical profile slug, isolated user-data-dir, CDP URL, and credentials payload contract for Flow runtime metadata,
+    - `core.videogen.adapters.flow_adapter.FlowAdapter` now requires account-scoped runtime credentials for account-backed execution and only allows global env fallback for explicit ephemeral/operator mode,
+    - `core.videogen.account_pool.AccountPool` now skips Flow accounts that are active in DB but missing a per-account `cdp_url` or `access_token`, so router fallback does not silently collapse onto a single global browser session.
+  - focused verification for the multi-account Flow control pass:
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_flow_profiles.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_account_pool.py tests\api\routers\test_videogen.py -q`
+    - result: `46 passed`
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_flow_profiles.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_account_pool.py tests\api\routers\test_videogen.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `106 passed`
+    - `powershell -ExecutionPolicy Bypass -File .\scripts\start_chrome_cdp_flow_profile.ps1 -ProfileName "Flow Backup" -Port 9445`
+    - result: PASS, printed `Account creds : {"profile_slug":"flow-backup","cdp_url":"http://127.0.0.1:9445","profile_name":"Flow Backup","browser_port":9445}`
+    - `Invoke-RestMethod http://127.0.0.1:9445/json/version | ConvertTo-Json -Compress`
+    - result: PASS, returned a live Chrome DevTools endpoint with `webSocketDebuggerUrl`
+  - reviewer and QA lanes were requested for this pass but both errored due local review infra disconnecting from `http://localhost:20128/v1/responses` before completion, so the PM session used self-review plus explicit verification evidence instead of claiming external reviewer sign-off.
+  - 2026-04-03 rotation follow-up:
+    - `core.videogen.router.VideoGenRouter.generate(...)` now falls back to the next candidate when a provider returns a failed `GenerationResult`, not only when it raises an exception,
+    - Flow-style insufficient-credit failures are now treated as depletion signals so the current account is marked unavailable for the cycle before trying the next Flow account.
+  - focused verification for failed-result fallback:
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `61 passed`
+  - live rotation smoke evidence:
+    - running `_generate_content_run_video_async(11)` from host with the Docker-backed database showed `Attempt 1/2: ... via flow-restorasi-main`, then `Attempt 2/2: ... via flow-backup-9445`, confirming the router now rotates across Flow accounts instead of stopping after the first failed provider result,
+    - account `3` failed first because its stored CDP endpoint was stale (`http://192.168.65.254:9222` timed out),
+    - account `4` was then attempted and reached the new backup profile endpoint (`http://127.0.0.1:9445`), but the run still failed because Playwright `connect_over_cdp` timed out after websocket connect, so the remaining blocker is CDP/session stability on the backup browser rather than missing fallback logic.
+  - 2026-04-03 CDP transport hardening:
+    - `scripts/flow_api_client.py` now supports raw DevTools websocket fallback for Flow session token fetch, project creation, text-to-video trigger, image-to-video trigger, and media URL resolution instead of depending entirely on `playwright.connect_over_cdp`,
+    - raw DevTools is now attempted first, with Playwright kept only as fallback, because live evidence showed Playwright `connect_over_cdp` timing out after websocket attach while raw DevTools `Runtime.evaluate` remained healthy,
+    - `core.videogen.adapters.flow_adapter.FlowAdapter` now rewrites loopback `cdp_url` values to a Docker Desktop host gateway when running inside containers and `FLOW_DOCKER_HOST_GATEWAY` is configured, so account-scoped Flow browser sessions can be reached from worker containers without manual credential rewriting per account.
+  - focused verification for raw-CDP fallback + container-aware rewrite:
+    - `.\.venv\Scripts\python.exe -m pytest tests\scripts\test_flow_api_client.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `75 passed`
+    - `.\.venv\Scripts\python.exe scripts\flow_api_client.py --cdp-url http://127.0.0.1:9445 credits`
+    - result: PASS, token extraction completed through the new fallback path instead of hanging on `connect_over_cdp`
+  - latest live evidence after the raw-CDP fix:
+    - rerunning `_generate_content_run_video_async(11)` from host now reaches account `4` without a CDP attach timeout,
+    - account `4` successfully answers `GET /json/list` and Flow credit lookup,
+    - the terminal failure is now `Insufficient AI credits for Flow generation: 0 available, 20 required`, which means the remaining live blocker on the backup lane is credit availability on that Google account rather than broken rotation or broken CDP transport.
+  - 2026-04-03 runtime account cleanup follow-up:
+    - video-generation account creation is now Flow-only at the API contract level, requiring `provider=flow`, `access_layer=playwright`, and a Playwright account type for new runtime accounts,
+    - browser profile runtime metadata has been generalized from Flow-specific naming to generic browser-profile naming via `core.videogen.browser_profiles` and `scripts/start_chrome_cdp_browser_profile.ps1`,
+    - the legacy Flow launcher scripts remain as compatibility wrappers, but the runtime credential payload now uses neutral `Browser Profile N` naming and `browser-cdp-*` directories,
+    - deprecated `kling` and `sora` runtime rows were removed from `videogen_accounts`, the remaining Flow rows were rewritten to generic browser-profile identities, and the live database was resequenced back to `id=1` and `id=2` with `videogen_accounts_id_seq=2`,
+    - live inspection of the two active browser profiles showed both `9444` and `9445` endpoints healthy, but they currently resolve to the same Google access token, so they are isolated browser profiles without distinct Flow credit pools yet.
+  - focused verification for the runtime-account cleanup pass:
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_browser_profiles.py tests\core\videogen\test_flow_profiles.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_account_pool.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\api\schemas\test_schemas.py tests\api\routers\test_videogen.py tests\scripts\test_flow_api_client.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `98 passed`
+    - `bun x tsc --noEmit` in `apps/dashboard`
+    - result: PASS
+  - 2026-04-04 prompt-book + Windows CDP stabilization follow-up:
+    - `docs/video_prompt_book.md` now records the repo-local rule that planner output stays typed JSON internally while provider prompts remain plain natural-language shot directions, aligned with the Google Veo and OpenAI Sora prompting guidance used for this lane,
+    - `core.pipeline.planning_service` and `tests/core/pipeline/test_planning_service.py` were tightened so fallback/live prompt packages emit segment prompts in the `Camera / Subject / Action / Context / Style & ambiance` form instead of loose generic strings,
+    - worker containers were updated to run against live workspace code for `apps/api/src`, `core`, and `shared`; the `worker-video` image was rebuilt repeatedly for `scripts/flow_api_client.py` changes because `scripts/` is not bind-mounted in Docker Desktop on this machine,
+    - the generic browser-profile launcher now supports explicit existing `user_data_dir` reuse plus Docker exposure, and the live Windows bridge was proven with `v4tov6` portproxy rules from `0.0.0.0:9444/9445 -> ::1:9444/9445`, which made `worker-video` able to read `/json/version` and `/json/list` for both profiles from `192.168.65.254`,
+    - live account validation from inside `worker-video` now shows two distinct Flow sessions instead of one duplicated token, and Browser Profile 2 reports `{"credits": 150, "userPaygateTier": "PAYGATE_TIER_NOT_PAID", "sku": "G1_FREEMIUM"}`,
+    - live `content_runs` smoke moved past the old transport failures:
+      - run `16` proved the lane now rotates cleanly from Browser Profile 1 (`0` credits) to Browser Profile 2 (`150` credits),
+      - run `18` still failed at raw UI generation with `Generate request not captured. Check browser.`,
+      - repo docs inspection at `docs/plans/2026-03-20-flow-adapter-integration.md` confirmed an older missing requirement: Flow defaults to image mode and the automation must switch to the video combobox option before generate,
+      - `scripts/flow_api_client.py` was then hardened with button scoring that prefers the submit button over `add_2`, fetch+XHR request capture, richer prompt typing for contenteditable boxes, explicit video-mode switching logic, and a functional fallback from raw CDP to Playwright when raw attach succeeds but functional generate fails,
+      - run `20` shows the lane is now failing deeper in the real UI path with `Could not find prompt input`, and worker logs confirm that after the current mode-switch attempt Playwright only sees the hidden `g-recaptcha-response` textarea. This is the remaining live blocker to claim stable provider generation on the current Flow frontend.
+  - focused verification for the 2026-04-04 follow-up:
+    - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_browser_profiles.py tests\core\videogen\test_flow_profiles.py -q`
+    - result: `5 passed`
+    - `.\.venv\Scripts\python.exe -m pytest tests\scripts\test_flow_api_client.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+    - result: `78 passed`
+  - 2026-04-04 live Flow stabilization continuation:
+    - `apps.api.src.routers.content_runs.create_content_run(...)` now validates `account_id` against the publish-account table before insert, so an invalid publish account returns a clean `404` instead of leaking a database-level foreign-key failure as a `500`,
+    - `scripts.flow_api_client.FlowAPIClient` now scores Playwright-visible buttons with the same submit-vs-add heuristic used by the raw CDP path, preventing `button:has-text("Buat")` from accidentally selecting the `add_2` button,
+    - Playwright mode switching is now conditional: when the Flow project surface already exposes a visible `role="textbox"` editor plus a real submit button, the client skips the old `Nano Banana` toggle path instead of destabilizing the editor surface,
+    - the Playwright path now treats spaced-out loading text like `M e m u a t…` as a real loading state and waits for the editor surface instead of failing immediately with `Could not find prompt input`,
+    - live worker probes now reach the deeper real submit path on Browser Profile 2 with `Found prompt input: [role="textbox"]`, `Found button: ... arrow_forwardBuat`, and `Clicked generate button`; the remaining blocker has narrowed to post-click network capture (`Generate request not captured`) rather than account rotation, CDP transport, or prompt-surface discovery,
+    - `docs/video_prompt_book.md` and `core.pipeline.planning_service` were strengthened with current prompt-shape guidance: keep provider prompts plain natural language, add timing only when it materially improves pacing, prefer iterative refinement over overloaded first-pass prompts, and keep negative constraints short and concrete.
+    - result: `78 passed`
+    - `docker compose build worker-video`
+    - result: PASS
+    - `docker compose up -d worker-video`
+    - result: PASS
+    - live CDP bridge proof from inside `worker-video`:
+      - `http://192.168.65.254:9444/json/version` -> `200`
+      - `http://192.168.65.254:9445/json/version` -> `200`
+      - `http://192.168.65.254:9444/json/list` -> `200`
+      - `http://192.168.65.254:9445/json/list` -> `200`
+  - 2026-04-04 raw-CDP generate/download stabilization:
+    - `core.videogen.flow_cdp.FlowCDPSession` now owns a real CDP session with request/response coordination instead of one-shot `Runtime.evaluate` only, which let the Flow raw lane keep trusted pointer input for mode switching while using browser-native key events and submit clicks where Flow proved more reliable,
+    - raw generate now succeeds live by:
+      - opening the project over CDP,
+      - enforcing `Video / 9:16 / x1`,
+      - dismissing transient Radix overlays before prompt entry,
+      - typing prompt text through per-character `Input.dispatchKeyEvent`,
+      - clicking the submit button through DOM `button.click()`,
+      - and waiting for `Network.responseReceived` plus matching `Network.loadingFinished` before reading the `batchAsyncGenerateVideo*` response body,
+    - media download no longer depends only on the legacy `media.getMediaUrlRedirect` lookup; when that redirect yields no signed URL, `scripts.flow_api_client.FlowAPIClient` now falls back to the successful media's edit page, clicks the visible `Download` button, and captures the resulting signed `storage.googleapis.com` request from CDP network events,
+    - `core.videogen.adapters.flow_adapter.FlowAdapter.download()` now passes `project_id` through to the client so adapter-backed downloads can use the edit-page fallback as well,
+    - live verification on Browser Profile 2:
+      - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_flow_cdp.py tests\scripts\test_flow_api_client.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+      - result: `88 passed`
+      - raw generate proof:
+        - `.\.venv\Scripts\python.exe - <<...client._generate_via_cdp_raw(...)...>>`
+        - result: returned a live operation payload with media id `b88bfbeb-9205-436e-a845-fd4604328079`, `remainingCredits: 30`, and `videoModelName: veo_3_1_t2v_fast_portrait`
+      - full CLI proof:
+        - `.\.venv\Scripts\python.exe scripts\flow_api_client.py --cdp-url http://127.0.0.1:9445 generate -p "Close-up restoration of a rusty metal vise, dramatic sparks, satisfying cleaning reveal, vertical short video" -a 9:16 -o outputs\flow_live_smoke`
+        - result: generation reached `MEDIA_GENERATION_STATUS_SUCCESSFUL`, media `0b8da02b-f44e-456f-bb23-a3f46743ac1f`, credits dropped from `30` to `10`
+      - download proof on that successful media:
+        - `.\.venv\Scripts\python.exe - <<...client.download_video(... project_id='72c71f2f-c877-433a-a454-4f4777ca6d06')...>>`
+        - result: saved `outputs\flow_live_smoke\flow_0b8da02b-f44e-456f-bb23-a3f46743ac1f.mp4`
+      - edit proof on the downloaded live asset:
+        - copied the MP4 into `arka-worker-clip-1` and ran `EditService.prepare_publish_asset(...)`
+        - result: returned `FILTERS ['prepare_publish_asset']` plus a generated thumbnail path, proving the downloaded Flow MP4 can move through the edit service in the container lane that has ffmpeg available
+    - residual live risk after this pass:
+      - Browser Profile 2 now has only `10` remaining credits, so a fresh full content-run smoke cannot be repeated safely until the account has more credits,
+      - Docker runtime on this workstation is still noisy (`arka-api-1` unhealthy and `worker-video` container lifecycle remains fragile), so the most reliable proof for this pass is the host-driven Flow client plus container-side edit verification rather than a clean `content_runs` API smoke,
+      - reviewer and QA sub-agents were requested again for this pass but both failed due the same local infra disconnect to `http://localhost:20128/v1/responses`, so this milestone still relies on self-review plus explicit verification evidence instead of external review sign-off.
+  - 2026-04-04 browser-profile normalization + Profile 3 stabilization follow-up:
+    - live database cleanup is now normalized back to exactly three active Flow accounts:
+      - `id=1` `Browser Profile 1`
+      - `id=2` `Browser Profile 2`
+      - `id=3` `Browser Profile 3`
+      - `videogen_accounts_id_seq=3`
+    - `core.videogen.flow_cdp.FlowCDPSession.set_prompt_text(...)` was hardened twice based on live Profile 3 probes:
+      - first pass added DOM insertion fallback for Slate editors,
+      - second pass corrected the real root cause by preferring `Input.insertText` on the focused Slate editor, then verifying committed prompt text before falling back to DOM mutation or per-key dispatch,
+    - `core.videogen.flow_cdp.FlowCDPSession._click_best_candidate(...)` now uses a dedicated candidate scorer that strongly prefers actual buttons/comboboxes over giant container `DIV`s, after live evidence showed settings probes could accidentally select the page root container instead of the intended button,
+    - focused verification after the FlowCDP prompt-input and click-scoring fixes:
+      - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_flow_cdp.py -q`
+      - result: `7 passed`
+      - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_flow_cdp.py tests\scripts\test_flow_api_client.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+      - result: `93 passed`
+    - latest live smoke evidence on Browser Profile 3:
+      - Profile 3 credits remain available (`100` seen before smoke),
+      - direct CLI smoke still fails with `Generate request not captured. Check browser.`,
+      - raw CDP probes now show why:
+        - `Input.insertText` successfully commits prompt text to the visible Slate editor,
+        - clicking the visible orange `arrow_forward / Buat` button no longer yields `Perintah harus diberikan`,
+        - instead, the free-tier unified Flow UI immediately generates an image and emits `flowMedia:batchGenerateImages` with model key `NARWHAL`, aspect `LANDSCAPE`, and `outputsPerPrompt=2`,
+        - this proves the remaining blocker on Profile 3 is no longer prompt entry, but reliable switching from the unified free-tier image surface into text-to-video mode before submit.
+    - additional live reverse-engineering evidence:
+      - `flow.projectInitialData` for Profile 3 exposes current tier defaults and confirms the account is video-capable:
+        - `serviceTier=SERVICE_TIER_INTERMEDIATE`
+        - `defaultVideoModelFamily=veo_3_1_fast`
+        - `lastSelectedVideoAspectRatio=VIDEO_ASPECT_RATIO_PORTRAIT`
+      - direct calls to the legacy `v1/video:batchAsyncGenerateVideoText` endpoint still reject with `403 reCAPTCHA evaluation failed` even when a fresh `grecaptcha.enterprise.execute(...)` token is supplied in tested payload/header variants, so the current stable path still depends on frontend-owned mode switching or a newer internal video endpoint contract that has not yet been derived from the updated Flow UI.
+    - current remaining live blocker:
+      - Browser Profile 3 uses a redesigned unified Flow surface where free-tier new projects open in image mode (`Nano Banana 2 / crop_16_9 / x2`),
+      - existing automation can now input prompt text reliably, but has not yet found the new deterministic control path that switches this surface into video generation before clicking submit.
+  - 2026-04-05 Flow production-path stabilization follow-up:
+    - root-cause investigation showed the remaining production failure was not account state but call ordering: `generate_text_to_video()` tried raw CDP first, and that raw attempt could leave a fresh Flow project in an invalid prompt state before Playwright fallback ran,
+    - `scripts.flow_api_client.FlowAPIClient._generate_via_cdp(...)` now prefers the Playwright path for text-to-video and only falls back to raw CDP when Playwright returns a functional error or throws,
+    - `_generate_via_cdp_playwright(...)` now mirrors the proven live recipe more closely:
+      - it waits for prompt commit before submit,
+      - prefers a visible submit locator over DOM index-only reconstruction,
+      - and captures the generate payload through `expect_response(...)` instead of depending only on a best-effort async response listener,
+    - download handling was also hardened:
+      - `_get_media_url_via_cdp_playwright(...)` now reuses live browser cookies to call `media.getMediaUrlRedirect` directly and capture the signed GCS redirect,
+      - `_get_media_url_via_edit_page(...)` now first harvests the already-loaded `storage.googleapis.com/.../video/...` URL from edit-page network activity before attempting any UI interaction,
+    - focused verification for this pass:
+      - `.\.venv\Scripts\python.exe -m pytest tests\scripts\test_flow_api_client.py tests\core\videogen\test_flow_cdp.py -q`
+      - result: `32 passed`
+    - live smoke evidence on Browser Profile 3:
+      - credits before smoke: `40`
+      - project `ab8c0366-3a49-4e3b-bbf8-19534f206a00` generated successfully through the production helper path with media `16a9be1a-da97-4984-931e-66bda08eebf1`,
+      - status polling reached `MEDIA_GENERATION_STATUS_SUCCESSFUL`,
+      - production download helper now resolves the signed video URL `storage.googleapis.com/ai-sandbox-videofx/video/...`,
+      - downloaded asset saved to `outputs/flow_live_smoke/flow_16a9be1a-da97-4984-931e-66bda08eebf1.mp4`,
+      - local file signature begins with `ftypisom`, confirming a real MP4 instead of the thumbnail JPEG fallback that was returned before this fix,
+      - remaining Profile 3 credits after this proof are effectively exhausted (`remainingCredits: 0` on status lookup), so another live text-to-video smoke now requires a replenished Flow account.
+    - residual verification gap after this pass:
+      - Docker Desktop is currently paused on this workstation, so I have not rerun the full `content_runs` backend path against the latest host-side Flow fixes in a clean container-backed environment,
+      - host-side `EditService.prepare_publish_asset(...)` could not be revalidated locally because the Windows host lacks the ffmpeg/ffprobe executable path expected by `core.engines.editor.VideoEditor`.
+    - additional verification after the first smoke:
+      - `.\.venv\Scripts\python.exe -m pytest tests\core\videogen\test_flow_cdp.py tests\scripts\test_flow_api_client.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+      - result: `101 passed`
+      - OpenCV host verification on `outputs/flow_live_smoke/flow_16a9be1a-da97-4984-931e-66bda08eebf1.mp4`:
+        - `opened: true`
+        - `frame_count: 192`
+        - `fps: 24.0`
+        - `width: 720`
+        - `height: 1280`
+        - extracted frame saved to `outputs/flow_live_smoke/flow_16a9be1a-da97-4984-931e-66bda08eebf1.last_frame_check.png`
+      - current environment caveats:
+        - Docker daemon is down (`dockerDesktopLinuxEngine` pipe missing),
+        - direct Playwright CDP attach on ports `9444/9445/9446` is still intermittently noisy (`ECONNRESET`), although the host-side raw/helper smoke succeeded earlier in this pass.
+  - 2026-04-06 host-tooling and edit verification follow-up:
+    - Docker Desktop is back up and the Arka stack is running again (`api`, `worker-video`, `worker-clip`, `worker-publish`, `worker-analytics`, `scheduler`, `postgres`, `redis`, `dashboard`),
+    - FFmpeg was installed on the Windows host through `winget` (`Gyan.FFmpeg.Essentials`),
+    - `core.engines.editor.VideoEditor` now resolves `ffmpeg` and `ffprobe` binaries from normal `PATH` first, then falls back to the WinGet links/package path on Windows so edit operations do not require a shell restart after install,
+    - host-side edit verification now succeeds directly against the live Flow MP4:
+      - `EditService.prepare_publish_asset(...)` on `outputs/flow_live_smoke/flow_16a9be1a-da97-4984-931e-66bda08eebf1.mp4` returns a thumbnail path and `filters_applied=["prepare_publish_asset"]`,
+    - focused verification for the resolver + host edit pass:
+      - `.\.venv\Scripts\python.exe -m pytest tests\core\engines\test_editor.py -q`
+      - result: `25 passed`
+      - `.\.venv\Scripts\python.exe -m pytest tests\core\engines\test_editor.py tests\core\videogen\test_flow_cdp.py tests\scripts\test_flow_api_client.py tests\core\videogen\adapters\test_flow_adapter.py tests\core\videogen\test_router.py tests\core\workers\test_content_run_generation_worker.py tests\core\videogen\test_scene_chain.py tests\integration\test_autopilot_v1_pipeline.py -q`
+      - result: `126 passed`
+    - current live-account note:
+      - database runtime rows are still normalized to exactly `id=1`, `id=2`, and `id=3`,
+      - Browser Profile 3 remains the only Flow profile with non-zero stored credit balance in DB metadata, while the live credits API currently returns only tier metadata and no spendable credit count field.
+
 ### 2026-04-01 - Agent system runtime closure
 - Status: completed
 - Owner: PM Agent
@@ -105,6 +432,26 @@
 _(none yet)_
 
 ## Known Tech Debt
+- 2026-04-06 - Reviewer-note remediation and live backend rerun
+  - Status: in_progress
+  - Owner: PM Agent
+  - Scope:
+    - harden Flow CDP session validation so the runtime refuses non-Flow tabs before generation starts,
+    - turn unsupported non-YouTube publish paths into explicit failures,
+    - tighten `YouTubePublisher` OAuth typing to real Google `Credentials`,
+    - make credit filtering respect explicit stored balances for Flow playwright accounts,
+    - normalize Flow quality tiers and model aliases so paid browser accounts are not dropped by routing,
+    - add explicit beat queue options and de-pin WinGet FFmpeg path resolution,
+    - reduce legacy adapter import fragility in `AccountPool`.
+  - Verification:
+    - ran `pytest tests/core/videogen/test_flow_cdp.py tests/core/workers/test_workers.py tests/core/publishers/test_publishers.py tests/core/videogen/test_credit_manager.py tests/core/workers/test_celery_routes.py tests/core/engines/test_editor.py tests/core/videogen/adapters/test_flow_adapter.py tests/core/videogen/test_router.py -q` -> `191 passed`,
+    - restarted `worker-video` and reran Arka backend smoke via `POST http://127.0.0.1:8000/api/v1/content-runs`,
+    - confirmed run `25` now routes only to `Browser Profile 3` instead of stale profiles `1/2`,
+    - confirmed live blocker narrowed from stale-account CDP routing to Flow session/UI state: `project.createProject` returned `401 Unauthorized`, then generation failed with `Could not find generate button`.
+  - Notes:
+    - the latest runtime no longer dies on stale zero-credit accounts first; current live failure is account/session specific on the correct profile,
+    - YouTube live upload remains unverified end-to-end and should still be treated as supervised-only.
+
 - Many source files and tests are untracked (new features not yet committed).
 - `scripts/init-gateway-db.sql` has zero references and may be dead.
 - `flow_api_capture_full.json` was tracked but was debug output - now removed.

@@ -95,7 +95,7 @@ class EducationalShortsAgent:
         self._write_json(run_dir / "production.json", {
             "project_id": production.project_id,
             "final_video_path": production.final_video_path,
-            "segments": [asdict(segment) for segment in production.segments],
+            "segments": [self._serialize_short_segment(segment) for segment in production.segments],
         })
 
         publish_result: PublishResult | None = None
@@ -291,6 +291,18 @@ class EducationalShortsAgent:
         self._topic_history_path.parent.mkdir(parents=True, exist_ok=True)
         with self._topic_history_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record) + "\n")
+
+    @staticmethod
+    def _serialize_short_segment(segment: Any) -> dict[str, Any]:
+        payload = asdict(segment)
+        output_path = payload.pop("video_path", getattr(segment, "output_path", ""))
+        duration_seconds = payload.pop(
+            "actual_duration_seconds",
+            getattr(segment, "duration_seconds", 0.0),
+        )
+        payload["output_path"] = output_path
+        payload["duration_seconds"] = duration_seconds or 0.0
+        return payload
 
     @staticmethod
     def _write_json(path: Path, payload: Any) -> None:

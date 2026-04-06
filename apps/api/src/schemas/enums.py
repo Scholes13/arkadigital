@@ -9,6 +9,7 @@ class Platform(str, Enum):
 
 
 class VideoGenProvider(str, Enum):
+    FLOW = "flow"
     KLING = "kling"
     SORA = "sora"
     VEO = "veo"

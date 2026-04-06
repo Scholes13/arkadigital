@@ -23,11 +23,28 @@ import argparse
 import asyncio
 import base64
 import json
+import re
+import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.videogen.flow_cdp import evaluate_on_flow_page, open_flow_cdp_session
+
+
+class FlowAuthError(RuntimeError):
+    """Raised when Flow browser/API auth state is no longer valid."""
+
+
+class FlowSurfaceStateError(RuntimeError):
+    """Raised when the attached Flow tab is in a non-generating UI state."""
 
 
 # ── Video helpers ────────────────────────────────────────────────────
@@ -133,11 +150,479 @@ class FlowAPIClient:
     async def close(self):
         await self.client.aclose()
 
+    @staticmethod
+    def _preferred_generate_button_tokens() -> tuple[str, ...]:
+        return (
+            "arrow_forward",
+            "generate",
+            "create",
+            "submit",
+            "send",
+            "buat",
+        )
+
+    @staticmethod
+    def _flow_aspect_label(aspect: str) -> str:
+        mapping = {
+            "VIDEO_ASPECT_RATIO_PORTRAIT": "9:16",
+            "VIDEO_ASPECT_RATIO_LANDSCAPE": "16:9",
+            "VIDEO_ASPECT_RATIO_SQUARE": "1:1",
+        }
+        return mapping.get(str(aspect or "").upper(), "16:9")
+
+    @staticmethod
+    def _excluded_generate_button_tokens() -> tuple[str, ...]:
+        return (
+            "add_2",
+            "add",
+            "media",
+            "scenebuilder",
+            "upload",
+        )
+
+    @classmethod
+    def _score_generate_button_candidate(cls, candidate: dict[str, Any]) -> int:
+        if not isinstance(candidate, dict):
+            return -1
+        if bool(candidate.get("disabled")):
+            return -1
+        haystack = " ".join(
+            str(candidate.get(key) or "").lower()
+            for key in ("text", "ariaLabel", "testId")
+        )
+        score = 0
+        for token in cls._preferred_generate_button_tokens():
+            if token in haystack:
+                score += 3
+        for token in cls._excluded_generate_button_tokens():
+            if token in haystack:
+                score -= 5
+        if "arrow_forward" in haystack:
+            score += 6
+        if any(token in haystack for token in ("generate", "buat", "create", "submit", "send")):
+            score += 2
+        return score
+
+    @classmethod
+    def _page_surface_ready_for_video_generation(
+        cls,
+        elements: list[dict[str, Any]],
+    ) -> bool:
+        has_visible_textbox = False
+        has_visible_submit = False
+        has_video_surface_control = False
+        has_image_surface_control = False
+        has_start_frame_slot = False
+        has_end_frame_slot = False
+        for element in elements:
+            if not isinstance(element, dict) or not bool(element.get("visible")):
+                continue
+            role = str(element.get("role") or "").lower()
+            content_editable = str(element.get("contentEditable") or "").lower()
+            tag = str(element.get("tag") or "").upper()
+            text_haystack = " ".join(
+                str(element.get(key) or "").lower()
+                for key in ("text", "ariaLabel", "testId")
+            )
+            if role == "textbox" or (
+                tag in {"DIV", "SPAN", "P"} and content_editable not in {"", "false", "inherit"}
+            ):
+                has_visible_textbox = True
+            if tag == "BUTTON" and cls._score_generate_button_candidate(element) > 0:
+                has_visible_submit = True
+            if any(token in text_haystack for token in ("mulai", "start frame", "start image")):
+                has_start_frame_slot = True
+            if any(token in text_haystack for token in ("akhir", "end frame", "end image")):
+                has_end_frame_slot = True
+            if (
+                "video" in text_haystack
+                and any(token in text_haystack for token in ("9:16", "16:9", "1:1", "3:4", "x1", "crop_"))
+            ):
+                has_video_surface_control = True
+            if any(token in text_haystack for token in ("nano banana", "gambar", "image", "x2", "x3", "x4")):
+                has_image_surface_control = True
+        if not (has_visible_textbox and has_visible_submit):
+            return False
+        if has_video_surface_control or (has_start_frame_slot and has_end_frame_slot):
+            return True
+        return not has_image_surface_control
+
+    @classmethod
+    def _should_wait_for_generation_surface(
+        cls,
+        body_excerpt: str,
+        elements: list[dict[str, Any]],
+    ) -> bool:
+        if cls._page_surface_ready_for_video_generation(elements):
+            return False
+        lowered = "".join(str(body_excerpt or "").lower().split())
+        return any(token in lowered for token in ("memuat", "loading", "load"))
+
+    @staticmethod
+    def _response_log_indicates_image_generation(
+        response_log: list[dict[str, Any]],
+    ) -> bool:
+        for entry in response_log:
+            url = str(entry.get("url") or "").lower()
+            if "batchgenerateimages" in url:
+                return True
+        return False
+
+    @classmethod
+    def _button_selection_js(cls) -> str:
+        preferred_tokens = json.dumps(list(cls._preferred_generate_button_tokens()))
+        excluded_tokens = json.dumps(list(cls._excluded_generate_button_tokens()))
+        return f"""
+        const preferredTokens = {preferred_tokens};
+        const excludedTokens = {excluded_tokens};
+        const buttons = Array.from(document.querySelectorAll('button'));
+        const scoredButtons = buttons
+          .map((candidate) => {{
+            if (!candidate || candidate.disabled) return {{ candidate, score: -1 }};
+            const visible = candidate.offsetParent !== null || getComputedStyle(candidate).position === 'fixed';
+            if (!visible) return {{ candidate, score: -1 }};
+            const text = ((candidate.textContent || '') + ' ' + (candidate.getAttribute('aria-label') || '')).toLowerCase();
+            const testId = (candidate.getAttribute('data-testid') || '').toLowerCase();
+            const haystack = `${{text}} ${{testId}}`;
+            let score = 0;
+            for (const token of preferredTokens) {{
+              if (haystack.includes(token)) score += 3;
+            }}
+            for (const token of excludedTokens) {{
+              if (haystack.includes(token)) score -= 5;
+            }}
+            if (haystack.includes('arrow_forward')) score += 6;
+            if (haystack.includes('generate') || haystack.includes('buat') || haystack.includes('create')) score += 2;
+            return {{ candidate, score }};
+          }})
+          .filter((entry) => entry.score > 0)
+          .sort((left, right) => right.score - left.score);
+        const generateButton = scoredButtons.length ? scoredButtons[0].candidate : null;
+        """
+
+    @classmethod
+    def _network_capture_js(cls) -> str:
+        return """
+        let captured = null;
+        const requestLog = [];
+        const originalFetch = window.fetch.bind(window);
+        const OriginalXHR = window.XMLHttpRequest;
+        const captureResponsePayload = async (url, response) => {
+          try {
+            requestLog.push({ transport: 'fetch', url: String(url || ''), status: response?.status || null });
+            if (!String(url || '').includes('batchAsyncGenerateVideo')) return;
+            if (response && typeof response.clone === 'function') {
+              const clone = response.clone();
+              const payload = await clone.json();
+              if (payload) captured = payload;
+            }
+          } catch (error) {}
+        };
+        class LoggedXHR extends OriginalXHR {
+          open(method, url, ...rest) {
+            this.__arka_url = url;
+            return super.open(method, url, ...rest);
+          }
+          send(body) {
+            this.addEventListener('loadend', () => {
+              try {
+                requestLog.push({ transport: 'xhr', url: String(this.__arka_url || ''), status: this.status });
+                if (
+                  String(this.__arka_url || '').includes('batchAsyncGenerateVideo') &&
+                  this.status === 200 &&
+                  this.responseText
+                ) {
+                  const payload = JSON.parse(this.responseText);
+                  if (payload) captured = payload;
+                }
+              } catch (error) {}
+            });
+            return super.send(body);
+          }
+        }
+        window.fetch = async (...args) => {
+          const response = await originalFetch(...args);
+          const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+          await captureResponsePayload(url, response);
+          return response;
+        };
+        window.XMLHttpRequest = LoggedXHR;
+        """
+
+    @staticmethod
+    def _network_capture_restore_js() -> str:
+        return """
+        window.fetch = originalFetch;
+        window.XMLHttpRequest = OriginalXHR;
+        """
+
+    @staticmethod
+    def _prompt_input_js(prompt_json: str) -> str:
+        return f"""
+        promptInput.focus();
+        if (promptInput.isContentEditable || promptInput.getAttribute('role') === 'textbox') {{
+          promptInput.textContent = '';
+          try {{
+            const selection = window.getSelection();
+            if (selection) {{
+              const range = document.createRange();
+              range.selectNodeContents(promptInput);
+              range.collapse(false);
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }}
+            document.execCommand('insertText', false, {prompt_json});
+          }} catch (error) {{}}
+          if ((promptInput.textContent || '').trim() !== {prompt_json}.trim()) {{
+            promptInput.textContent = {prompt_json};
+          }}
+          promptInput.dispatchEvent(new InputEvent('beforeinput', {{ bubbles: true, data: {prompt_json}, inputType: 'insertText' }}));
+          promptInput.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {prompt_json}, inputType: 'insertText' }}));
+        }} else {{
+          const prototype = Object.getPrototypeOf(promptInput);
+          const descriptor = prototype ? Object.getOwnPropertyDescriptor(prototype, 'value') : null;
+          if (descriptor && descriptor.set) {{
+            descriptor.set.call(promptInput, {prompt_json});
+          }} else {{
+            promptInput.value = {prompt_json};
+          }}
+          promptInput.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {prompt_json}, inputType: 'insertText' }}));
+        }}
+        promptInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        """
+
+    @staticmethod
+    def _mode_selection_js() -> str:
+        return """
+        const findVisibleTextCandidate = (selectors, matcher) => {
+          const nodes = Array.from(document.querySelectorAll(selectors));
+          return nodes.find((node) => {
+            if (!node) return false;
+            const visible = node.offsetParent !== null || getComputedStyle(node).position === 'fixed';
+            if (!visible) return false;
+            const text = ((node.textContent || '') + ' ' + (node.getAttribute('aria-label') || '')).trim();
+            return matcher(text.toLowerCase());
+          }) || null;
+        };
+
+        const currentMode = findVisibleTextCandidate('button,[role="button"],[role="combobox"]', (text) => (
+          text.includes('nano banana') ||
+          text.includes('crop_16_9') ||
+          text.includes('video')
+        ));
+        if (currentMode) {
+          const currentText = ((currentMode.textContent || '') + ' ' + (currentMode.getAttribute('aria-label') || '')).toLowerCase();
+          if (!currentText.includes('videocrop_16_9x1')) {
+            currentMode.click();
+            await sleep(500);
+            const videoModeOption = findVisibleTextCandidate(
+              'button,[role="button"],[role="option"],[role="menuitem"],li,div',
+              (text) => text.includes('videocrop_16_9x1') || text.includes('video crop_16_9x1') || text.includes('video')
+            );
+            if (videoModeOption) {
+              videoModeOption.click();
+              await sleep(1000);
+            }
+          }
+        }
+        """
+
+    @staticmethod
+    def _surface_snapshot_js() -> str:
+        return """
+        (() => {
+          const selectors = '[role="textbox"], [contenteditable], button, [role="button"], [role="combobox"]';
+          return Array.from(document.querySelectorAll(selectors)).map((node, index) => ({
+            index,
+            tag: node.tagName,
+            role: node.getAttribute('role'),
+            text: ((node.textContent || '') + ' ' + (node.getAttribute('aria-label') || '')).trim(),
+            ariaLabel: node.getAttribute('aria-label'),
+            testId: node.getAttribute('data-testid'),
+            disabled: !!node.disabled,
+            visible: !!(node.offsetParent !== null || getComputedStyle(node).position === 'fixed'),
+            contentEditable: node.getAttribute('contenteditable'),
+          }));
+        })()
+        """
+
+    @classmethod
+    def _build_text_to_video_expression(cls, *, prompt: str, project_id: str) -> str:
+        prompt_json = json.dumps(prompt)
+        project_id_json = json.dumps(project_id)
+        return f"""
+        (async () => {{
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          const projectId = {project_id_json};
+          const projectUrl = `https://labs.google/fx/id/tools/flow/project/${{projectId}}`;
+          if (!location.href.includes(`/project/${{projectId}}`)) {{
+            location.href = projectUrl;
+            for (let i = 0; i < 60; i++) {{
+              if (location.href.includes(`/project/${{projectId}}`)) break;
+              await sleep(500);
+            }}
+            await sleep(3000);
+          }}
+
+          {cls._network_capture_js()}
+
+          try {{
+            const inputSelectors = [
+              'textarea:not(.g-recaptcha-response)',
+              '[contenteditable="true"]',
+              'input[type="text"][placeholder*="prompt" i]',
+              'input[type="text"][placeholder*="describe" i]',
+              'input[type="text"][placeholder*="type" i]',
+              '[role="textbox"]',
+              'textarea[placeholder]',
+            ];
+            let promptInput = null;
+            for (const selector of inputSelectors) {{
+              const candidate = document.querySelector(selector);
+              if (candidate && (candidate.offsetParent !== null || getComputedStyle(candidate).position === 'fixed')) {{
+                promptInput = candidate;
+                break;
+              }}
+            }}
+            if (!promptInput) {{
+              return {{ error: 'Could not find prompt input' }};
+            }}
+
+            {cls._mode_selection_js()}
+            {cls._prompt_input_js(prompt_json)}
+            await sleep(500);
+
+            {cls._button_selection_js()}
+            if (!generateButton) {{
+              return {{
+                error: 'Could not find generate button',
+                debug: {{
+                  requestLog: requestLog.slice(-20),
+                  bodyExcerpt: document.body.innerText.slice(0, 600),
+                }},
+              }};
+            }}
+
+            const selectedButtonText = ((generateButton.textContent || '') + ' ' + (generateButton.getAttribute('aria-label') || '')).trim();
+            generateButton.click();
+            for (let i = 0; i < 45; i++) {{
+              if (captured) break;
+              await sleep(1000);
+            }}
+            return captured || {{
+              error: 'Generate request not captured. Check browser.',
+              debug: {{
+                selectedButtonText,
+                requestLog: requestLog.slice(-20),
+                bodyExcerpt: document.body.innerText.slice(0, 600),
+              }},
+            }};
+          }} finally {{
+            {cls._network_capture_restore_js()}
+          }}
+        }})()
+        """
+
+    @classmethod
+    def _build_image_to_video_expression(
+        cls,
+        *,
+        prompt: str,
+        project_id: str,
+        image_bytes_b64: str,
+    ) -> str:
+        prompt_json = json.dumps(prompt)
+        project_id_json = json.dumps(project_id)
+        image_b64_json = json.dumps(image_bytes_b64)
+        return f"""
+        (async () => {{
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          const projectId = {project_id_json};
+          const projectUrl = `https://labs.google/fx/id/tools/flow/project/${{projectId}}`;
+          if (!location.href.includes(`/project/${{projectId}}`)) {{
+            location.href = projectUrl;
+            for (let i = 0; i < 60; i++) {{
+              if (location.href.includes(`/project/${{projectId}}`)) break;
+              await sleep(500);
+            }}
+            await sleep(3000);
+          }}
+
+          {cls._network_capture_js()}
+
+          try {{
+            const fileInput = document.querySelector('input[type="file"]');
+            if (!fileInput) {{
+              return {{ error: 'Could not find file input' }};
+            }}
+
+            const binary = atob({image_b64_json});
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) {{
+              bytes[i] = binary.charCodeAt(i);
+            }}
+            const blob = new Blob([bytes], {{ type: 'image/png' }});
+            const file = new File([blob], 'start-frame.png', {{ type: 'image/png' }});
+            const dataTransfer = new DataTransfer();
+            dataTransfer.items.add(file);
+            fileInput.files = dataTransfer.files;
+            fileInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            await sleep(3000);
+
+            const textboxes = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]'));
+            const promptInput = textboxes.find((candidate) => candidate && (candidate.offsetParent !== null || getComputedStyle(candidate).position === 'fixed'));
+            if (!promptInput) {{
+              return {{ error: 'Could not find prompt input' }};
+            }}
+
+            {cls._mode_selection_js()}
+            {cls._prompt_input_js(prompt_json)}
+            await sleep(500);
+
+            {cls._button_selection_js()}
+            if (!generateButton) {{
+              return {{
+                error: 'Could not find generate button',
+                debug: {{
+                  requestLog: requestLog.slice(-20),
+                  bodyExcerpt: document.body.innerText.slice(0, 600),
+                }},
+              }};
+            }}
+
+            const selectedButtonText = ((generateButton.textContent || '') + ' ' + (generateButton.getAttribute('aria-label') || '')).trim();
+            generateButton.click();
+            for (let i = 0; i < 45; i++) {{
+              if (captured) break;
+              await sleep(1000);
+            }}
+            return captured || {{
+              error: 'Generate request not captured',
+              debug: {{
+                selectedButtonText,
+                requestLog: requestLog.slice(-20),
+                bodyExcerpt: document.body.innerText.slice(0, 600),
+              }},
+            }};
+          }} finally {{
+            {cls._network_capture_restore_js()}
+          }}
+        }})()
+        """
+
     # ── Auth ─────────────────────────────────────────────────────────
 
     @staticmethod
     async def get_token_from_cdp(cdp_url: str) -> str:
         """Extract access token from Flow browser session via CDP."""
+        last_auth_error: str | None = None
+        try:
+            return await FlowAPIClient._get_token_from_cdp_raw(cdp_url)
+        except Exception:
+            return await FlowAPIClient._get_token_from_cdp_playwright(cdp_url)
+
+    @staticmethod
+    async def _get_token_from_cdp_playwright(cdp_url: str) -> str:
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
@@ -160,6 +645,24 @@ class FlowAPIClient:
                 await new_page.close()
                 await browser.close()
 
+    @staticmethod
+    async def _get_token_from_cdp_raw(cdp_url: str) -> str:
+        payload = await evaluate_on_flow_page(
+            cdp_url,
+            """
+            (async () => {
+              const response = await fetch('/fx/api/auth/session', { credentials: 'include' });
+              return await response.json();
+            })()
+            """,
+        )
+        if not isinstance(payload, dict):
+            raise RuntimeError("Flow auth session payload was not a JSON object")
+        token = str(payload.get("access_token", "") or "")
+        if not token:
+            raise RuntimeError(f"No access_token in session: {list(payload.keys())}")
+        return token
+
     # ── Credits ──────────────────────────────────────────────────────
 
     async def get_credits(self) -> dict:
@@ -170,11 +673,12 @@ class FlowAPIClient:
     # ── Project Management ───────────────────────────────────────────
 
     async def create_project(self, title: str | None = None) -> str:
-        """Create project via TRPC. Falls back to generating a random project ID."""
+        """Create project via TRPC and prefer the active browser project on auth fallback."""
         if not title:
             from datetime import datetime
             title = datetime.now().strftime("%b %d - %H:%M")
 
+        last_auth_error: str | None = None
         try:
             resp = await self.client.post(
                 f"{TRPC_BASE}/project.createProject",
@@ -184,18 +688,84 @@ class FlowAPIClient:
             data = resp.json()
             project_id = data["result"]["data"]["json"]["result"]["projectId"]
             return project_id
-        except Exception:
-            # TRPC needs cookie auth, not Bearer token.
-            # If we have CDP, create via browser. Otherwise use a random UUID.
-            if self._cdp_url:
-                return await self._create_project_via_cdp(title)
-            # Generate a random project ID — googleapis endpoints accept any UUID
-            project_id = str(uuid.uuid4())
-            print(f"  Using generated project ID: {project_id}")
-            return project_id
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in {401, 403}:
+                last_auth_error = f"Flow project.createProject returned HTTP {status_code}"
+
+        if self._cdp_url:
+            project_id = await self._create_project_via_cdp(title)
+            if project_id:
+                return project_id
+
+            current_project_id = await self._get_current_project_id_from_cdp()
+            if current_project_id:
+                body_excerpt = await self._get_current_body_excerpt_from_cdp()
+                if self._body_indicates_scene_builder(body_excerpt):
+                    raise FlowSurfaceStateError(
+                        "Attached Flow tab is in SceneBuilder/media mode. Open a fresh text-to-video "
+                        "project in the browser profile and retry."
+                    )
+                print(f"  Reusing current Flow project: {current_project_id}")
+                return current_project_id
+
+        if last_auth_error:
+            raise FlowAuthError(
+                f"{last_auth_error}. Re-login Flow in the attached browser profile and retry."
+            )
+
+        project_id = str(uuid.uuid4())
+        print(f"  Using generated project ID: {project_id}")
+        return project_id
 
     async def _create_project_via_cdp(self, title: str) -> str:
         """Create project via browser CDP."""
+        try:
+            result = await self._create_project_via_cdp_raw(title)
+        except Exception:
+            result = await self._create_project_via_cdp_playwright(title)
+
+        if result:
+            return result
+        return ""
+
+    async def _get_current_project_id_from_cdp(self) -> str | None:
+        if not self._cdp_url:
+            return None
+
+        payload = await evaluate_on_flow_page(
+            self._cdp_url,
+            """
+            (() => {
+              const href = String(window.location.href || '');
+              const match = href.match(/\\/project\\/([0-9a-fA-F-]+)/);
+              return match ? match[1] : null;
+            })()
+            """,
+        )
+        project_id = str(payload or "").strip()
+        return project_id or None
+
+    async def _get_current_body_excerpt_from_cdp(self) -> str:
+        if not self._cdp_url:
+            return ""
+        payload = await evaluate_on_flow_page(
+            self._cdp_url,
+            "document.body ? document.body.innerText.slice(0, 2000) : ''",
+        )
+        return str(payload or "")
+
+    @staticmethod
+    def _body_indicates_scene_builder(body_excerpt: str) -> bool:
+        normalized = " ".join(str(body_excerpt or "").lower().split())
+        return (
+            "mulai berkreasi atau lepaskan media" in normalized
+            and "mulai" in normalized
+            and "akhir" in normalized
+        )
+
+    async def _create_project_via_cdp_playwright(self, title: str) -> str | None:
+        """Create project via browser CDP using Playwright."""
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
@@ -228,12 +798,29 @@ class FlowAPIClient:
 
             await browser.close()
 
-            if result:
-                return result
-            # Fallback
-            project_id = str(uuid.uuid4())
-            print(f"  Using generated project ID: {project_id}")
-            return project_id
+            return result
+
+    async def _create_project_via_cdp_raw(self, title: str) -> str | None:
+        payload = await evaluate_on_flow_page(
+            self._cdp_url,
+            f"""
+            (async () => {{
+              try {{
+                const resp = await fetch('/fx/api/trpc/project.createProject', {{
+                  method: 'POST',
+                  headers: {{ 'Content-Type': 'application/json' }},
+                  credentials: 'include',
+                  body: JSON.stringify({{ json: {{ projectTitle: {json.dumps(title)}, toolName: 'PINHOLE' }} }})
+                }});
+                const data = await resp.json();
+                return data?.result?.data?.json?.result?.projectId || null;
+              }} catch (error) {{
+                return null;
+              }}
+            }})()
+            """,
+        )
+        return str(payload).strip() or None
 
     # ── Text to Video ────────────────────────────────────────────────
 
@@ -310,6 +897,36 @@ class FlowAPIClient:
         session_id: str,
         seed: int,
     ) -> dict:
+        try:
+            playwright_result = await self._generate_via_cdp_playwright(
+                prompt, project_id, aspect, model_key, batch_id, session_id, seed
+            )
+            if isinstance(playwright_result, dict) and str(playwright_result.get("error", "")).strip():
+                error_text = str(playwright_result.get("error", "")).lower()
+                if (
+                    "generate request not captured" in error_text
+                    or "could not find" in error_text
+                    or "image mode" in error_text
+                ):
+                    return await self._generate_via_cdp_raw(
+                        prompt, project_id, aspect, model_key, batch_id, session_id, seed
+                    )
+            return playwright_result
+        except Exception:
+            return await self._generate_via_cdp_raw(
+                prompt, project_id, aspect, model_key, batch_id, session_id, seed
+            )
+
+    async def _generate_via_cdp_playwright(
+        self,
+        prompt: str,
+        project_id: str,
+        aspect: str,
+        model_key: str,
+        batch_id: str,
+        session_id: str,
+        seed: int,
+    ) -> dict:
         """Execute generate by driving the Flow UI via browser CDP.
 
         Fills the prompt textarea, clicks generate, and intercepts the
@@ -329,6 +946,25 @@ class FlowAPIClient:
                 await browser.close()
                 return {"error": "No Flow tab found in browser"}
 
+            aspect_label = self._flow_aspect_label(aspect)
+            multiplier_label = "x1"
+
+            async def _first_visible_locator(candidates):
+                for locator in candidates:
+                    try:
+                        if await locator.count() and await locator.first.is_visible(timeout=1000):
+                            return locator.first
+                    except Exception:
+                        continue
+                return None
+
+            async def _click_first_visible(candidates, *, force: bool = False) -> bool:
+                locator = await _first_visible_locator(candidates)
+                if locator is None:
+                    return False
+                await locator.click(timeout=10000, force=force)
+                return True
+
             # Navigate to project if needed
             if f"/project/{project_id}" not in page.url:
                 await page.goto(
@@ -338,33 +974,102 @@ class FlowAPIClient:
                 )
                 await page.wait_for_timeout(3000)
 
-            # Set up network intercept for the generate response
+            # Keep a short rolling response log for debugging, but use
+            # expect_response for the actual generate payload because it is
+            # more reliable than relying on an async event handler alone.
             result_holder = {"data": None}
+            response_log: list[dict[str, Any]] = []
 
-            async def on_response(response):
-                if result_holder["data"]:
-                    return
+            def on_response(response):
                 try:
-                    url = response.url
-                    if "batchAsyncGenerateVideo" in url and response.status == 200:
-                        body = await response.text()
-                        result_holder["data"] = json.loads(body)
+                    response_log.append({"url": response.url, "status": response.status})
+                    if len(response_log) > 20:
+                        del response_log[:-20]
                 except Exception:
                     pass
 
             page.on("response", on_response)
 
             try:
+                surface_snapshot = await page.evaluate(self._surface_snapshot_js())
+                body_excerpt = await page.evaluate(
+                    "() => document.body ? document.body.innerText.slice(0, 800) : ''"
+                )
+                for _ in range(20):
+                    if self._page_surface_ready_for_video_generation(surface_snapshot):
+                        break
+                    if not self._should_wait_for_generation_surface(
+                        body_excerpt,
+                        surface_snapshot,
+                    ):
+                        break
+                    await page.wait_for_timeout(1000)
+                    surface_snapshot = await page.evaluate(self._surface_snapshot_js())
+                    body_excerpt = await page.evaluate(
+                        "() => document.body ? document.body.innerText.slice(0, 800) : ''"
+                    )
+                surface_ready = self._page_surface_ready_for_video_generation(surface_snapshot)
+
+                # Only try to force a mode switch when the current page does not
+                # already expose a visible prompt surface plus a real submit button.
+                if not surface_ready:
+                    try:
+                        mode_toggle = await _first_visible_locator(
+                            [
+                                page.locator("button").filter(has_text=re.compile(r"Nano Banana", re.I)),
+                                page.locator("button").filter(has_text=re.compile(r"\\bVideo\\b", re.I)),
+                                page.locator('[role="button"]').filter(has_text=re.compile(r"Nano Banana|\\bVideo\\b", re.I)),
+                                page.locator('[role="combobox"]'),
+                            ]
+                        )
+                        if mode_toggle is not None:
+                            await mode_toggle.click(timeout=10000, force=True)
+                            await page.wait_for_timeout(500)
+                            await _click_first_visible(
+                                [
+                                    page.locator('button,[role="option"],[role="menuitem"]').filter(
+                                        has_text=re.compile(r"\\bVideo\\b", re.I)
+                                    )
+                                ],
+                                force=True,
+                            )
+                            await page.wait_for_timeout(500)
+                            await _click_first_visible(
+                                [
+                                    page.locator('button,[role="option"],[role="menuitem"]').filter(
+                                        has_text=aspect_label
+                                    )
+                                ],
+                                force=True,
+                            )
+                            await page.wait_for_timeout(300)
+                            await _click_first_visible(
+                                [
+                                    page.locator('button,[role="option"],[role="menuitem"]').filter(
+                                        has_text=multiplier_label
+                                    )
+                                ],
+                                force=True,
+                            )
+                            await page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+                    try:
+                        await page.keyboard.press("Escape")
+                        await page.wait_for_timeout(300)
+                    except Exception:
+                        pass
+
                 # Find and fill the prompt input
                 # Flow uses various input types - try multiple selectors
                 prompt_input = None
                 for selector in [
+                    '[role="textbox"]',
+                    '[contenteditable]:not([contenteditable="false"])',
                     'textarea:not(.g-recaptcha-response)',
-                    '[contenteditable="true"]',
                     'input[type="text"][placeholder*="prompt" i]',
                     'input[type="text"][placeholder*="describe" i]',
                     'input[type="text"][placeholder*="type" i]',
-                    '[role="textbox"]',
                     'textarea[placeholder]',
                 ]:
                     try:
@@ -381,103 +1086,235 @@ class FlowAPIClient:
                     debug_info = await page.evaluate("""
                         () => {
                             const inputs = [];
-                            document.querySelectorAll('textarea, input[type="text"], [contenteditable="true"], [role="textbox"]').forEach(el => {
+                            document.querySelectorAll('textarea, input[type="text"], [contenteditable], [role="textbox"]').forEach(el => {
                                 inputs.push({
                                     tag: el.tagName,
                                     type: el.type || '',
                                     placeholder: el.placeholder || '',
                                     className: (el.className || '').substring(0, 80),
-                                    visible: el.offsetParent !== null,
-                                    contentEditable: el.contentEditable,
+                                    visible: el.offsetParent !== null || getComputedStyle(el).position === 'fixed',
+                                    contentEditable: el.getAttribute('contenteditable'),
                                     role: el.getAttribute('role'),
+                                    text: (el.textContent || '').trim().substring(0, 120),
                                 });
                             });
-                            return inputs;
+                            return {
+                                inputs,
+                                bodyExcerpt: document.body ? document.body.innerText.slice(0, 800) : '',
+                            };
                         }
                     """)
                     print(f"  Could not find prompt input. Available inputs:")
-                    for inp in debug_info:
+                    for inp in debug_info.get("inputs", []):
                         print(f"    {json.dumps(inp)}")
+                    print(f"  Body excerpt: {debug_info.get('bodyExcerpt', '')}")
                     page.remove_listener("response", on_response)
                     await browser.close()
                     return {"error": "Could not find prompt input"}
 
-                await prompt_input.click()
-                await prompt_input.fill(prompt)
+                await prompt_input.click(force=True)
+                try:
+                    await page.keyboard.press("Control+A")
+                except Exception:
+                    pass
+                await page.keyboard.type(prompt, delay=12)
                 await page.wait_for_timeout(500)
+                try:
+                    await page.wait_for_function(
+                        """
+                        (expectedPrompt) => {
+                          const body = document.body ? document.body.innerText : '';
+                          return body.includes(expectedPrompt) && body.toLowerCase().includes('hapus perintah');
+                        }
+                        """,
+                        prompt,
+                        timeout=5000,
+                    )
+                except Exception:
+                    try:
+                        await page.wait_for_function(
+                            """
+                            (expectedPrompt) => {
+                              const body = document.body ? document.body.innerText : '';
+                              return body.includes(expectedPrompt);
+                            }
+                            """,
+                            prompt,
+                            timeout=2000,
+                        )
+                    except Exception:
+                        pass
+                body_excerpt = await page.evaluate(
+                    "() => document.body ? document.body.innerText.slice(0, 800) : ''"
+                )
 
                 # Find and click the generate/create button
                 generate_btn = None
-                for selector in [
-                    'button:has-text("Generate")',
-                    'button:has-text("Create")',
-                    'button:has-text("Buat")',
-                    'button:has-text("arrow_forwardBuat")',
-                    'button:has-text("arrow_forwardCreate")',
-                    'button:has-text("arrow_forwardGenerate")',
-                    'button[aria-label*="Generate"]',
-                    'button[aria-label*="Create"]',
-                    'button[aria-label*="Buat"]',
-                    'button[aria-label*="Send"]',
-                    'button[aria-label*="Submit"]',
-                    'button[data-testid*="generate"]',
-                    'button[data-testid*="submit"]',
-                    'button[type="submit"]',
-                ]:
-                    try:
-                        btn = page.locator(selector).first
-                        if await btn.is_visible(timeout=1000):
-                            generate_btn = btn
-                            print(f"  Found button: {selector}")
-                            break
-                    except Exception:
+                preferred_generate_btn = None
+                try:
+                    preferred_candidates = page.locator("button").filter(
+                        has_text=re.compile(r"arrow_forward|buat|generate|create|submit|send", re.I)
+                    )
+                    visible_candidates = []
+                    for index in range(await preferred_candidates.count()):
+                        candidate = preferred_candidates.nth(index)
+                        try:
+                            if await candidate.is_visible(timeout=1000):
+                                visible_candidates.append(candidate)
+                        except Exception:
+                            continue
+                    if visible_candidates:
+                        preferred_generate_btn = visible_candidates[-1]
+                except Exception:
+                    preferred_generate_btn = None
+
+                buttons_info = await page.evaluate("""
+                    () => {
+                        const buttons = [];
+                        document.querySelectorAll('button').forEach((b, index) => {
+                            buttons.push({
+                                index,
+                                text: (b.textContent || '').trim().substring(0, 80),
+                                ariaLabel: b.getAttribute('aria-label'),
+                                type: b.type,
+                                disabled: !!b.disabled,
+                                visible: b.offsetParent !== null || getComputedStyle(b).position === 'fixed',
+                                className: (b.className || '').substring(0, 80),
+                                testId: b.getAttribute('data-testid'),
+                            });
+                        });
+                        return buttons;
+                    }
+                """)
+                best_button = None
+                best_score = -1
+                for candidate in buttons_info:
+                    if not bool(candidate.get("visible")):
                         continue
+                    score = self._score_generate_button_candidate(candidate)
+                    if score > best_score:
+                        best_score = score
+                        best_button = candidate
+
+                if preferred_generate_btn is not None:
+                    generate_btn = preferred_generate_btn
+                    print("  Found button:", json.dumps({"locator": "preferred-visible-submit"}))
+                elif best_button and best_score > 0:
+                    generate_btn = page.locator("button").nth(int(best_button["index"]))
+                    print(
+                        "  Found button:",
+                        json.dumps(
+                            {
+                                "index": best_button["index"],
+                                "text": best_button.get("text"),
+                                "ariaLabel": best_button.get("ariaLabel"),
+                                "score": best_score,
+                            }
+                        ),
+                    )
 
                 if not generate_btn:
-                    # Debug: dump all visible buttons
-                    buttons_info = await page.evaluate("""
-                        () => {
-                            const btns = [];
-                            document.querySelectorAll('button').forEach(b => {
-                                if (b.offsetParent !== null) {
-                                    btns.push({
-                                        text: (b.textContent || '').trim().substring(0, 50),
-                                        ariaLabel: b.getAttribute('aria-label'),
-                                        type: b.type,
-                                        disabled: b.disabled,
-                                        className: (b.className || '').substring(0, 80),
-                                        testId: b.getAttribute('data-testid'),
-                                    });
-                                }
-                            });
-                            return btns;
-                        }
-                    """)
-                    print(f"  Could not find generate button. Visible buttons:")
-                    for btn_info in buttons_info:
-                        print(f"    {json.dumps(btn_info)}")
-                    page.remove_listener("response", on_response)
-                    await browser.close()
-                    return {"error": "Could not find generate button"}
+                    print("  Generate button not visible; trying keyboard submit fallback")
+                    try:
+                        async with page.expect_response(
+                            lambda response: "batchAsyncGenerateVideo" in response.url and response.status == 200,
+                            timeout=12000,
+                        ) as response_info:
+                            await prompt_input.press("Control+Enter")
+                        response = await response_info.value
+                        result_holder["data"] = await response.json()
+                    except Exception:
+                        if self._body_indicates_scene_builder(body_excerpt):
+                            page.remove_listener("response", on_response)
+                            await browser.close()
+                            return {
+                                "error": (
+                                    "Flow surface is in SceneBuilder/media mode. Open a fresh text-to-video "
+                                    "project in the browser profile and retry."
+                                )
+                            }
+                        print(f"  Could not find generate button. Visible buttons:")
+                        for btn_info in buttons_info:
+                            if btn_info.get("visible"):
+                                print(f"    {json.dumps(btn_info)}")
+                        page.remove_listener("response", on_response)
+                        await browser.close()
+                        return {"error": "Could not find generate button"}
 
-                await generate_btn.click()
-                print("  Clicked generate button")
-
-                # Wait for the API response
-                for _ in range(30):
-                    if result_holder["data"]:
-                        break
+                try:
+                    async with page.expect_response(
+                        lambda response: "batchAsyncGenerateVideo" in response.url and response.status == 200,
+                        timeout=30000,
+                    ) as response_info:
+                        await generate_btn.click()
+                        print("  Clicked generate button")
+                    response = await response_info.value
+                    result_holder["data"] = await response.json()
+                except Exception:
                     await page.wait_for_timeout(1000)
 
             finally:
                 page.remove_listener("response", on_response)
 
-            await browser.close()
+                await browser.close()
 
         if result_holder["data"]:
             return result_holder["data"]
 
-        return {"error": "Generate request not captured. Check browser."}
+        if self._response_log_indicates_image_generation(response_log):
+            return {
+                "error": "Flow surface stayed in image mode.",
+                "debug": {
+                    "responses": response_log,
+                    "project_id": project_id,
+                    "aspect": aspect_label,
+                    "multiplier": multiplier_label,
+                },
+            }
+
+        return {
+            "error": "Generate request not captured. Check browser.",
+            "debug": {
+                "responses": response_log,
+                "project_id": project_id,
+                "body_excerpt": body_excerpt[:800] if isinstance(body_excerpt, str) else "",
+            },
+        }
+
+    async def _generate_via_cdp_raw(
+        self,
+        prompt: str,
+        project_id: str,
+        aspect: str,
+        model_key: str,
+        batch_id: str,
+        session_id: str,
+        seed: int,
+    ) -> dict:
+        aspect_label = self._flow_aspect_label(aspect)
+        async with open_flow_cdp_session(self._cdp_url) as session:
+            await session.open_project(project_id)
+            await session.ensure_video_generation_surface(
+                aspect_label=aspect_label,
+                multiplier_label="x1",
+            )
+            await session.dismiss_transient_overlays()
+            await session.set_prompt_text(prompt)
+            try:
+                await session.click_generate_button()
+            except Exception:
+                await session.submit_generation_shortcut()
+            payload = await session.wait_for_generate_response(timeout_seconds=45)
+        if isinstance(payload, dict):
+            return payload
+        return {
+            "error": "Generate request not captured. Check browser.",
+            "debug": {
+                "project_id": project_id,
+                "aspect": aspect_label,
+                "multiplier": "x1",
+            },
+        }
 
     # ── Image to Video ───────────────────────────────────────────────
 
@@ -517,6 +1354,36 @@ class FlowAPIClient:
         """
         if not self._cdp_url:
             return {"error": "CDP URL required for image-to-video"}
+
+        try:
+            return await self._generate_image_to_video_via_cdp_raw(
+                prompt=prompt,
+                project_id=project_id,
+                start_image_path=start_image_path,
+                end_image_path=end_image_path,
+                aspect_ratio=aspect_ratio,
+                seed=seed,
+            )
+        except Exception:
+            return await self._generate_image_to_video_via_cdp_playwright(
+                prompt=prompt,
+                project_id=project_id,
+                start_image_path=start_image_path,
+                end_image_path=end_image_path,
+                aspect_ratio=aspect_ratio,
+                seed=seed,
+            )
+
+    async def _generate_image_to_video_via_cdp_playwright(
+        self,
+        prompt: str,
+        project_id: str,
+        start_image_path: str,
+        end_image_path: str | None = None,
+        aspect_ratio: str = "landscape",
+        seed: int | None = None,
+    ) -> dict:
+        """Generate video from start image via Playwright CDP UI automation."""
 
         from playwright.async_api import async_playwright
 
@@ -618,6 +1485,24 @@ class FlowAPIClient:
 
         return {"error": "Generate request not captured"}
 
+    async def _generate_image_to_video_via_cdp_raw(
+        self,
+        prompt: str,
+        project_id: str,
+        start_image_path: str,
+        end_image_path: str | None = None,
+        aspect_ratio: str = "landscape",
+        seed: int | None = None,
+    ) -> dict:
+        image_bytes_b64 = base64.b64encode(Path(start_image_path).read_bytes()).decode()
+        expression = self._build_image_to_video_expression(
+            prompt=prompt,
+            project_id=project_id,
+            image_bytes_b64=image_bytes_b64,
+        )
+        payload = await evaluate_on_flow_page(self._cdp_url, expression)
+        return payload if isinstance(payload, dict) else {"error": "Generate request not captured"}
+
     # ── Poll Status ──────────────────────────────────────────────────
 
     async def check_status(self, media_name: str, project_id: str) -> dict:
@@ -709,7 +1594,7 @@ class FlowAPIClient:
 
     # ── Download ─────────────────────────────────────────────────────
 
-    async def get_media_url(self, media_name: str) -> str | None:
+    async def get_media_url(self, media_name: str, project_id: str | None = None) -> str | None:
         """Get download URL for a media item.
 
         The TRPC redirect endpoint needs cookie auth, so we use CDP
@@ -728,45 +1613,176 @@ class FlowAPIClient:
 
         # Fallback: use CDP to get the URL
         if self._cdp_url:
-            return await self._get_media_url_via_cdp(media_name)
+            media_url = await self._get_media_url_via_cdp(media_name)
+            if media_url:
+                return media_url
+            if project_id:
+                return await self._get_media_url_via_edit_page(media_name, project_id)
 
         return None
 
     async def _get_media_url_via_cdp(self, media_name: str) -> str | None:
         """Get media download URL by navigating to redirect endpoint in new tab."""
+        try:
+            return await self._get_media_url_via_cdp_raw(media_name)
+        except Exception:
+            return await self._get_media_url_via_cdp_playwright(media_name)
+
+    async def _get_media_url_via_cdp_playwright(self, media_name: str) -> str | None:
+        """Get media download URL via browser cookies from the active CDP session."""
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(self._cdp_url)
             ctx = browser.contexts[0]
-            new_page = await ctx.new_page()
             try:
+                cookies = await ctx.cookies("https://labs.google")
+                cookie_jar = {
+                    str(cookie.get("name") or ""): str(cookie.get("value") or "")
+                    for cookie in cookies
+                    if str(cookie.get("name") or "")
+                }
                 redirect_url = (
                     f"https://labs.google/fx/api/trpc/media.getMediaUrlRedirect"
                     f"?name={media_name}"
                 )
-                resp = await new_page.goto(
-                    redirect_url,
-                    wait_until="domcontentloaded",
-                    timeout=15000,
-                )
-                final_url = new_page.url
-                # Verify it's a GCS signed URL
-                if "storage.googleapis.com" in final_url:
-                    return final_url
+                async with httpx.AsyncClient(
+                    follow_redirects=False,
+                    timeout=30,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/146.0.0.0 Safari/537.36"
+                        )
+                    },
+                ) as http_client:
+                    resp = await http_client.get(redirect_url, cookies=cookie_jar)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    final_url = str(resp.headers.get("location") or "").strip()
+                    if "storage.googleapis.com" in final_url:
+                        return final_url
                 return None
             except Exception as exc:
                 print(f"  CDP URL fetch error: {exc}")
                 return None
             finally:
-                await new_page.close()
                 await browser.close()
 
+    async def _get_media_url_via_cdp_raw(self, media_name: str) -> str | None:
+        payload = await evaluate_on_flow_page(
+            self._cdp_url,
+            f"""
+            (async () => {{
+              try {{
+                const response = await fetch(
+                  '/fx/api/trpc/media.getMediaUrlRedirect?name=' + encodeURIComponent({json.dumps(media_name)}),
+                  {{
+                    credentials: 'include',
+                    redirect: 'follow',
+                  }}
+                );
+                return response.url || null;
+              }} catch (error) {{
+                return null;
+              }}
+            }})()
+            """,
+        )
+        value = str(payload).strip() if payload is not None else ""
+        return value or None
+
+    async def _get_media_url_via_edit_page(self, media_name: str, project_id: str) -> str | None:
+        status = await self.check_status(media_name, project_id)
+        media_items = status.get("media", [])
+        media = media_items[0] if media_items else {}
+        workflow_id = str(media.get("workflowId") or "").strip()
+        if not workflow_id:
+            return None
+
+        async with open_flow_cdp_session(self._cdp_url) as session:
+            await session.send(
+                "Page.navigate",
+                {
+                    "url": (
+                        f"https://labs.google/fx/id/tools/flow/project/{project_id}"
+                        f"/edit/{workflow_id}"
+                    )
+                },
+            )
+            await asyncio.sleep(3)
+            event = await session.wait_for_event(
+                lambda queued_event: queued_event.get("method") in {
+                    "Network.requestWillBeSent",
+                    "Network.responseReceived",
+                }
+                and (
+                    "storage.googleapis.com/ai-sandbox-videofx/video/"
+                    in str(
+                        (
+                            queued_event.get("params", {}).get("request", {}).get("url")
+                            or queued_event.get("params", {}).get("response", {}).get("url")
+                            or ""
+                        )
+                    )
+                ),
+                timeout_seconds=5,
+            )
+            if event:
+                params = event.get("params", {})
+                request_url = str(params.get("request", {}).get("url") or "").strip()
+                response_url = str(params.get("response", {}).get("url") or "").strip()
+                if response_url or request_url:
+                    return response_url or request_url
+            clicked = await session.evaluate(
+                """
+                (() => {
+                  const button = Array.from(document.querySelectorAll('button')).find((candidate) => {
+                    const text = ((candidate.textContent || '') + ' ' + (candidate.getAttribute('aria-label') || '')).toLowerCase();
+                    const visible = candidate.offsetParent !== null || getComputedStyle(candidate).position === 'fixed';
+                    return visible && !candidate.disabled && (text.includes('download') || text.includes('unduh'));
+                  });
+                  if (!button) return false;
+                  button.click();
+                  return true;
+                })()
+                """
+            )
+            if not clicked:
+                return None
+
+            event = await session.wait_for_event(
+                lambda queued_event: queued_event.get("method") in {
+                    "Network.requestWillBeSent",
+                    "Network.responseReceived",
+                }
+                and (
+                    "storage.googleapis.com"
+                    in str(
+                        (
+                            queued_event.get("params", {}).get("request", {}).get("url")
+                            or queued_event.get("params", {}).get("response", {}).get("url")
+                            or ""
+                        )
+                    )
+                ),
+                timeout_seconds=20,
+            )
+            if not event:
+                return None
+            params = event.get("params", {})
+            request_url = str(params.get("request", {}).get("url") or "").strip()
+            response_url = str(params.get("response", {}).get("url") or "").strip()
+            return response_url or request_url or None
+
     async def download_video(
-        self, media_name: str, output_dir: str = "outputs"
+        self,
+        media_name: str,
+        output_dir: str = "outputs",
+        project_id: str | None = None,
     ) -> str | None:
         """Download video by media name."""
-        url = await self.get_media_url(media_name)
+        url = await self.get_media_url(media_name, project_id=project_id)
         if not url:
             print(f"  Could not get URL for {media_name}")
             return None
@@ -794,6 +1810,18 @@ async def cmd_credits(client: FlowAPIClient, args):
     print(f"Credits: {data.get('credits', '?')}")
     print(f"Tier: {data.get('userPaygateTier', '?')}")
     print(f"SKU: {data.get('sku', '?')}")
+
+
+def _print_generation_error(prefix: str, result: dict[str, Any]) -> None:
+    err = result.get("error")
+    debug = result.get("debug")
+    if isinstance(err, str):
+        print(f"{prefix}: {err[:200]}")
+    else:
+        print(f"{prefix}: {json.dumps(err, indent=2)[:300]}")
+    if debug:
+        print("  Debug:")
+        print(json.dumps(debug, indent=2, ensure_ascii=False)[:2000])
 
 
 async def cmd_generate(client: FlowAPIClient, args):
@@ -825,11 +1853,7 @@ async def cmd_generate(client: FlowAPIClient, args):
     )
 
     if "error" in result:
-        err = result["error"]
-        if isinstance(err, str):
-            print(f"Generation failed: {err[:200]}")
-        else:
-            print(f"Generation failed: {json.dumps(err, indent=2)[:300]}")
+        _print_generation_error("Generation failed", result)
         return
 
     operations = result.get("operations", [])
@@ -853,7 +1877,7 @@ async def cmd_generate(client: FlowAPIClient, args):
     # Download
     if args.download:
         print(f"\nDownloading video...")
-        await client.download_video(media_name, args.output_dir)
+        await client.download_video(media_name, args.output_dir, project_id=project_id)
 
     # Upsample if requested
     if args.upsample:
@@ -868,7 +1892,7 @@ async def cmd_generate(client: FlowAPIClient, args):
                 up_media = await client.wait_for_completion(up_name, project_id)
                 if up_media and args.download:
                     print(f"  Downloading 1080p...")
-                    await client.download_video(up_name, args.output_dir)
+                    await client.download_video(up_name, args.output_dir, project_id=project_id)
 
 
 async def cmd_download(client: FlowAPIClient, args):
@@ -934,11 +1958,7 @@ async def cmd_chain(client: FlowAPIClient, args):
             )
 
         if "error" in result:
-            err = result["error"]
-            if isinstance(err, str):
-                print(f"  Generation failed: {err[:200]}")
-            else:
-                print(f"  Generation failed: {json.dumps(err, indent=2)[:300]}")
+            _print_generation_error("  Generation failed", result)
             break
 
         operations = result.get("operations", [])
@@ -967,7 +1987,7 @@ async def cmd_chain(client: FlowAPIClient, args):
 
         # Download segment
         print(f"  Downloading segment {i+1}...")
-        seg_path = await client.download_video(media_name, str(output_dir))
+        seg_path = await client.download_video(media_name, str(output_dir), project_id=project_id)
         if not seg_path:
             print(f"  Download failed for segment {i+1}")
             break

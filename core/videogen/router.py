@@ -28,6 +28,10 @@ from core.videogen.models_registry import ModelsRegistry
 logger = logging.getLogger(__name__)
 
 
+def _normalize_model_name(name: str) -> str:
+    return str(name or "").strip().lower().replace(".", "_")
+
+
 @dataclass
 class RouteCandidate:
     """A (account, adapter) pair selected by the router."""
@@ -119,6 +123,25 @@ class VideoGenRouter:
                     candidate.estimated_cost,
                 )
                 result = await candidate.adapter.generate(request)
+                if result.status == "failed":
+                    last_error = result.error or "Generation failed"
+                    acc_id = str(candidate.account.get("id", ""))
+                    logger.warning(
+                        "Attempt %d returned failed status for %s: %s",
+                        i + 1,
+                        acc_id,
+                        last_error,
+                    )
+                    if self._is_credit_exhaustion_error(result.error):
+                        self._pool.mark_depleted(acc_id)
+                    else:
+                        self._pool.mark_rate_limited(acc_id, retry_after_seconds=300)
+                    continue
+                result.raw = {
+                    **(result.raw or {}),
+                    "account_id": str(candidate.account.get("id", "")),
+                    "model": candidate.model,
+                }
                 return result
             except Exception as e:
                 last_error = str(e)
@@ -134,6 +157,24 @@ class VideoGenRouter:
             job_id="",
             status="failed",
             error=f"All {min(len(candidates), max_retries)} attempts failed. Last error: {last_error}",
+        )
+
+    @staticmethod
+    def _is_credit_exhaustion_error(error: str | None) -> bool:
+        normalized = str(error or "").strip().lower()
+        if not normalized:
+            return False
+        return any(
+            token in normalized
+            for token in (
+                "insufficient",
+                "not enough credit",
+                "not enough credits",
+                "credit exhausted",
+                "credits exhausted",
+                "saldo habis",
+                "quota exceeded",
+            )
         )
 
     # -- candidate selection -------------------------------------------------
@@ -166,9 +207,26 @@ class VideoGenRouter:
         if not capable_models:
             capable_models = self._registry.filter_by_mode(mode)
         capable_model_names = {m.model_name for m in capable_models}
+        capable_model_lookup = {
+            _normalize_model_name(model_name): model_name
+            for model_name in capable_model_names
+        }
 
         # 2. Active accounts
         active = self._pool.get_active_accounts()
+
+        provider_allowlist = request.extra.get("provider_allowlist", [])
+        if provider_allowlist:
+            allowed = {
+                str(provider).strip().lower()
+                for provider in provider_allowlist
+                if str(provider).strip()
+            }
+            active = [
+                acc
+                for acc in active
+                if str(acc.get("provider", "")).strip().lower() in allowed
+            ]
 
         # 3. Budget mode filter
         active = self._credit_mgr.filter_by_budget_mode(active, budget_mode)
@@ -177,7 +235,11 @@ class VideoGenRouter:
         candidates: list[RouteCandidate] = []
         for acc in active:
             available_models = acc.get("models_available", [])
-            matched = [m for m in available_models if m in capable_model_names]
+            matched = [
+                capable_model_lookup[_normalize_model_name(model_name)]
+                for model_name in available_models
+                if _normalize_model_name(model_name) in capable_model_lookup
+            ]
             if not matched:
                 continue
 

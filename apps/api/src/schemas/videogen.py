@@ -1,15 +1,16 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
-from .enums import AccessLayer, AccountType, QualityTier, VideoGenProvider
+from .enums import QualityTier
 
 
 class VideoGenAccountCreate(BaseModel):
-    provider: VideoGenProvider
+    provider: Literal["flow"] = "flow"
     aggregator: str | None = None
-    access_layer: AccessLayer
-    account_type: AccountType
+    access_layer: Literal["playwright"] = "playwright"
+    account_type: Literal["playwright_free", "playwright_paid"] = "playwright_paid"
     account_name: str
     credentials: str  # plaintext, will be encrypted on save
     models_available: list[str] = []
@@ -18,6 +19,10 @@ class VideoGenAccountCreate(BaseModel):
     monthly_limit: float | None = None
     subscription_plan: str | None = None
     priority: int = 10
+
+    @model_validator(mode="after")
+    def validate_flow_only_runtime(self) -> "VideoGenAccountCreate":
+        return self
 
 
 class VideoGenAccountUpdate(BaseModel):
@@ -36,10 +41,10 @@ class VideoGenAccountResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    provider: str
+    provider: Literal["flow"]
     aggregator: str | None
-    access_layer: str
-    account_type: str
+    access_layer: Literal["playwright"]
+    account_type: Literal["playwright_free", "playwright_paid"]
     account_name: str
     # NOTE: credentials are NEVER returned
     credit_balance: float

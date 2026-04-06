@@ -15,6 +15,7 @@ from core.videogen.adapters.base import (
     GenerationRequest,
     GenerationResult,
 )
+from core.pipeline.contracts import PromptSegment
 from core.engines.composer import (
     CompositionRecipe,
     Segment,
@@ -299,6 +300,24 @@ class TestGenerateChained:
         assert req2.image_url is None
 
     @pytest.mark.asyncio
+    async def test_failed_generation_result_does_not_attempt_download(self):
+        router = _mock_router(return_value=_failed_result("playwright browser missing"))
+        pipe = SceneChainPipeline(router=router)
+
+        async def _bad_download(job_id):
+            raise AssertionError("download_fn should not be called for failed generation")
+
+        with patch.object(pipe._editor, "extract_frame", new_callable=AsyncMock):
+            result = await pipe.generate_chained(
+                ["S1"],
+                download_fn=_bad_download,
+            )
+
+        assert len(result.errors) == 1
+        assert "playwright browser missing" in result.errors[0]
+        assert result.recipe.segments[0].file_path is None
+
+    @pytest.mark.asyncio
     async def test_frame_extraction_failure_falls_back_to_t2v(self):
         """If frame extraction fails, next segment uses T2V instead of I2V."""
         router = _mock_router()
@@ -390,6 +409,60 @@ class TestGenerateChained:
 
         call_kwargs = router.generate.call_args[1]
         assert call_kwargs["budget_mode"] == BudgetMode.FREE
+
+    @pytest.mark.asyncio
+    async def test_segment_objects_preserve_per_segment_durations(self):
+        router = _mock_router()
+        pipe = SceneChainPipeline(router=router)
+
+        async def _download(job_id):
+            return f"/tmp/{job_id}.mp4"
+
+        with patch.object(pipe._editor, "extract_frame", new_callable=AsyncMock,
+                          return_value="/tmp/f.png"):
+            result = await pipe.generate_chained(
+                [
+                    PromptSegment(segment_index=1, duration_seconds=8, prompt="Restore vise covered in rust."),
+                    PromptSegment(segment_index=2, duration_seconds=12, prompt="Final reveal of polished vise."),
+                ],
+                download_fn=_download,
+            )
+
+        req0: GenerationRequest = router.generate.call_args_list[0][0][0]
+        req1: GenerationRequest = router.generate.call_args_list[1][0][0]
+        assert req0.duration == 8
+        assert req1.duration == 12
+        assert result.recipe.segments[0].duration == 8
+        assert result.recipe.segments[1].duration == 12
+
+    @pytest.mark.asyncio
+    async def test_stop_on_first_error_halts_later_segments(self):
+        call_count = 0
+
+        async def _gen_side_effect(request, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise RuntimeError("provider timeout")
+            return _ok_result(f"j{call_count}")
+
+        router = _mock_router(side_effect=_gen_side_effect)
+        pipe = SceneChainPipeline(router=router)
+
+        async def _download(job_id):
+            return f"/tmp/{job_id}.mp4"
+
+        with patch.object(pipe._editor, "extract_frame", new_callable=AsyncMock,
+                          return_value="/tmp/f.png"):
+            result = await pipe.generate_chained(
+                ["S1", "S2", "S3"],
+                download_fn=_download,
+                stop_on_first_error=True,
+            )
+
+        assert len(router.generate.call_args_list) == 2
+        assert len(result.errors) == 1
+        assert result.recipe.segment_count == 2
 
     @pytest.mark.asyncio
     async def test_segment_stores_reference_image(self):

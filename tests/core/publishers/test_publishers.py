@@ -9,6 +9,7 @@ All publishers use official platform APIs:
 
 import os
 import pytest
+from google.oauth2.credentials import Credentials
 
 from core.publishers.base import (
     BasePublisher,
@@ -83,6 +84,10 @@ class TestPlatform:
 
 
 class TestYouTubePublisher:
+    def test_rejects_non_credentials_oauth_payload(self):
+        with pytest.raises(TypeError, match="Credentials instance"):
+            YouTubePublisher(oauth_credentials={"token": "abc"})  # type: ignore[arg-type]
+
     @pytest.mark.asyncio
     async def test_publish_success(self, tmp_path):
         video = tmp_path / "test.mp4"
@@ -91,7 +96,10 @@ class TestYouTubePublisher:
         async def mock_upload(video_path, body, credentials):
             return {"id": "yt-abc123", "snippet": {"title": body["snippet"]["title"]}}
 
-        pub = YouTubePublisher(upload_fn=mock_upload)
+        pub = YouTubePublisher(
+            oauth_credentials=Credentials(token="test-token"),
+            upload_fn=mock_upload,
+        )
         req = PublishRequest(
             video_path=str(video),
             title="My Video",

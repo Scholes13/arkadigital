@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -75,10 +76,10 @@ PAGE_OBJECTS: dict[str, PageObject] = {
     ),
     "sora": PageObject(
         provider="sora",
-        login_url="https://sora.com",
-        generate_url="https://sora.com",
-        prompt_selector='textarea[placeholder*="Describe" i], textarea',
-        submit_selector='button:has-text("Generate"), button[aria-label="Generate"]',
+        login_url="https://sora.chatgpt.com/library",
+        generate_url="https://sora.chatgpt.com/library",
+        prompt_selector='textarea, [contenteditable="true"], [role="textbox"]',
+        submit_selector='button:has-text("Create video"), button:has-text("Create"), button:has-text("Generate"), button[aria-label="Generate"]',
         oauth_provider="openai",
     ),
     "runway": PageObject(
@@ -160,15 +161,27 @@ class PlaywrightAdapter(BaseAdapter):
     async def _ensure_session(self, page) -> None:
         """Ensure we have a valid login session; re-login if expired."""
         if not self._session_mgr.is_expired(self._account_id):
-            # Restore existing session
             session = self._session_mgr.get_session(self._account_id)
-            if session and "storage_state" in session:
-                await page.context.add_cookies(session.get("cookies", []))
+            if session:
+                cookies = session.get("cookies") or session.get(
+                    "storage_state", {}
+                ).get("cookies", [])
+                if cookies:
+                    await page.context.add_cookies(cookies)
             return
 
-        # Need to login
+        if not any(
+            (
+                self._credentials.get("email"),
+                self._credentials.get("password"),
+            )
+        ):
+            raise RuntimeError(
+                f"No reusable session and no credentials available for {self.provider}/{self._account_id}"
+            )
+
         logger.info(
-            "Session expired for %s/%s — re-authenticating",
+            "Session expired for %s/%s - re-authenticating",
             self.provider, self._account_id,
         )
         session_data = await self._perform_login(page)
@@ -197,6 +210,25 @@ class PlaywrightAdapter(BaseAdapter):
             flow = EmailLoginFlow(email, password)
             return await flow.login(page, po.login_url)
 
+    def _get_navigation_wait_until(self) -> str:
+        if self.provider == "sora":
+            return "domcontentloaded"
+        return "networkidle"
+
+    def _get_cdp_url(self) -> str | None:
+        if self.provider != "sora":
+            return None
+
+        candidates = [
+            self._credentials.get("cdp_url", ""),
+            os.getenv(f"{self.provider.upper()}_PLAYWRIGHT_CDP_URL", ""),
+            os.getenv("PLAYWRIGHT_CDP_URL", ""),
+        ]
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
     # -- BaseAdapter interface -----------------------------------------------
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
@@ -208,16 +240,37 @@ class PlaywrightAdapter(BaseAdapter):
 
         po = self._page_object
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=self._headless)
-            context = await browser.new_context()
-            page = await context.new_page()
+            browser = None
+            page = None
+            owns_browser = False
 
             try:
+                cdp_url = self._get_cdp_url()
+                if cdp_url:
+                    try:
+                        browser = await p.chromium.connect_over_cdp(cdp_url)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Could not connect to CDP browser at {cdp_url} for {self.provider}. "
+                            "Start the host browser remote debugging endpoint before running autoplay."
+                        ) from exc
+                    context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                    page = await context.new_page()
+                else:
+                    browser = await p.chromium.launch(headless=self._headless)
+                    context = await browser.new_context()
+                    page = await context.new_page()
+                    owns_browser = True
+
                 # Ensure we're logged in
                 await self._ensure_session(page)
 
                 # Navigate to generation page
-                await page.goto(po.generate_url, wait_until="networkidle")
+                await page.goto(
+                    po.generate_url,
+                    wait_until=self._get_navigation_wait_until(),
+                    timeout=30000,
+                )
 
                 # Fill prompt
                 prompt_el = page.locator(po.prompt_selector).first
@@ -244,7 +297,10 @@ class PlaywrightAdapter(BaseAdapter):
                     raw={"provider": self.provider, "method": "playwright"},
                 )
             finally:
-                await browser.close()
+                if page is not None:
+                    await page.close()
+                if browser is not None and owns_browser:
+                    await browser.close()
 
     async def check_credits(self) -> CreditInfo:
         """For Playwright accounts, credits are typically visual-only."""

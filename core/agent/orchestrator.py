@@ -96,6 +96,7 @@ class AgentOrchestrator:
         tool_executor: Callable[..., Awaitable[ToolResult]] | None = None,
         max_iterations: int = MAX_ITERATIONS,
         memory: Any | None = None,
+        brain: Any | None = None,
     ) -> None:
         """
         Args:
@@ -104,11 +105,13 @@ class AgentOrchestrator:
             tool_executor: Async callable that executes (tool_name, params) → ToolResult.
             max_iterations: Safety limit on ReAct loop iterations.
             memory: Optional MemoryManager for context injection and persistence.
+            brain: Optional Brain instance retained for runtime integrations.
         """
         self._llm_fn = llm_fn or self._default_llm
         self._tool_executor = tool_executor or self._default_tool_executor
         self._max_iterations = max_iterations
         self._memory = memory
+        self._brain = brain
 
     # -- public API ----------------------------------------------------------
 

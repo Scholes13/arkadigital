@@ -123,6 +123,12 @@ class TestPageObject:
             assert po.login_url.startswith("https://"), f"{name} missing login_url"
             assert po.generate_url.startswith("https://"), f"{name} missing generate_url"
 
+    def test_sora_page_object_matches_chatgpt_library_flow(self):
+        po = PAGE_OBJECTS["sora"]
+        assert po.login_url == "https://sora.chatgpt.com/library"
+        assert po.generate_url == "https://sora.chatgpt.com/library"
+        assert "Create video" in po.submit_selector
+
 
 # ===================================================================
 # PlaywrightAdapter
@@ -191,3 +197,102 @@ class TestPlaywrightAdapterGetStatus:
         result = await adapter.get_status("pw-kling-acc_1-12345")
         assert result.status == "completed"
         assert result.job_id == "pw-kling-acc_1-12345"
+
+
+class _FakeContext:
+    def __init__(self):
+        self.cookies_added = []
+
+    async def add_cookies(self, cookies):
+        self.cookies_added.extend(cookies)
+
+
+class _FakePage:
+    def __init__(self):
+        self.context = _FakeContext()
+
+
+class TestPlaywrightAdapterSessionReuse:
+    @pytest.mark.asyncio
+    async def test_ensure_session_reuses_existing_cookies_without_login(self):
+        mgr = OAuthSessionManager()
+        mgr.set_session(
+            "acc_1",
+            {"cookies": [{"name": "sid", "value": "cookie"}]},
+            expires_at=datetime.utcnow() + timedelta(hours=2),
+        )
+        adapter = PlaywrightAdapter(
+            provider="sora",
+            session_manager=mgr,
+            account_id="acc_1",
+            credentials={"email": "", "password": ""},
+        )
+        page = _FakePage()
+
+        await adapter._ensure_session(page)
+
+        assert page.context.cookies_added == [{"name": "sid", "value": "cookie"}]
+
+    @pytest.mark.asyncio
+    async def test_ensure_session_raises_when_login_is_needed_but_credentials_missing(self):
+        mgr = OAuthSessionManager()
+        adapter = PlaywrightAdapter(
+            provider="sora",
+            session_manager=mgr,
+            account_id="acc_1",
+            credentials={"email": "", "password": ""},
+        )
+        page = _FakePage()
+
+        with pytest.raises(RuntimeError, match="No reusable session and no credentials available"):
+            await adapter._ensure_session(page)
+
+
+class TestPlaywrightAdapterNavigationMode:
+    def test_sora_uses_domcontentloaded_for_generate_page(self):
+        mgr = OAuthSessionManager()
+        adapter = PlaywrightAdapter(
+            provider="sora",
+            session_manager=mgr,
+            account_id="acc_1",
+            credentials={"email": "", "password": ""},
+        )
+
+        assert adapter._get_navigation_wait_until() == "domcontentloaded"
+
+    def test_non_sora_uses_networkidle_for_generate_page(self):
+        mgr = OAuthSessionManager()
+        adapter = PlaywrightAdapter(
+            provider="kling",
+            session_manager=mgr,
+            account_id="acc_1",
+            credentials={"email": "", "password": ""},
+        )
+
+        assert adapter._get_navigation_wait_until() == "networkidle"
+
+
+class TestPlaywrightAdapterCdpResolution:
+    def test_sora_prefers_env_cdp_url(self, monkeypatch):
+        monkeypatch.setenv("PLAYWRIGHT_CDP_URL", "http://127.0.0.1:9222")
+        mgr = OAuthSessionManager()
+        adapter = PlaywrightAdapter(
+            provider="sora",
+            session_manager=mgr,
+            account_id="acc_1",
+            credentials={"email": "", "password": ""},
+        )
+
+        assert adapter._get_cdp_url() == "http://127.0.0.1:9222"
+
+    def test_non_sora_does_not_use_global_cdp_url(self, monkeypatch):
+        monkeypatch.setenv("PLAYWRIGHT_CDP_URL", "http://127.0.0.1:9222")
+        mgr = OAuthSessionManager()
+        adapter = PlaywrightAdapter(
+            provider="kling",
+            session_manager=mgr,
+            account_id="acc_1",
+            credentials={"email": "", "password": ""},
+        )
+
+        assert adapter._get_cdp_url() is None

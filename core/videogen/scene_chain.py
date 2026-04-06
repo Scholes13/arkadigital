@@ -45,6 +45,7 @@ from core.engines.composer import (
     SegmentType,
 )
 from core.engines.editor import VideoEditor
+from core.pipeline.contracts import PromptSegment
 from core.videogen.adapters.base import (
     BudgetMode,
     GenerationMode,
@@ -122,7 +123,7 @@ class SceneChainPipeline:
 
     async def generate_chained(
         self,
-        prompts: list[str],
+        prompts: list[str] | list[PromptSegment] | list[dict[str, Any]],
         *,
         segment_duration: int = 5,
         aspect_ratio: str = "9:16",
@@ -131,13 +132,15 @@ class SceneChainPipeline:
         style_hint: str | None = None,
         first_segment_image: str | None = None,
         download_fn: Any | None = None,
+        request_extra: dict[str, Any] | None = None,
+        stop_on_first_error: bool = False,
     ) -> SceneChainResult:
         """Generate a multi-segment video with character consistency.
 
         Parameters
         ----------
-        prompts : list[str]
-            One prompt per segment.  Segment count = ``len(prompts)``.
+        prompts : list[str] | list[PromptSegment] | list[dict]
+            Prompt strings or richer segment objects. Segment count = ``len(prompts)``.
         segment_duration : int
             Duration per segment in seconds (default 5).
         aspect_ratio : str
@@ -162,6 +165,11 @@ class SceneChainPipeline:
         if not prompts:
             raise ValueError("At least one prompt is required")
 
+        normalized_prompts = self._normalize_prompts(
+            prompts,
+            default_segment_duration=segment_duration,
+        )
+
         segments: list[ChainedSegmentResult] = []
         recipe_segments: list[Segment] = []
         errors: list[str] = []
@@ -169,7 +177,9 @@ class SceneChainPipeline:
 
         last_frame_path: str | None = first_segment_image
 
-        for i, prompt in enumerate(prompts):
+        for i, prompt_entry in enumerate(normalized_prompts):
+            prompt = prompt_entry["prompt"]
+            current_duration = prompt_entry["duration_seconds"]
             is_first = (i == 0) and (first_segment_image is None)
 
             # Decide generation mode:
@@ -185,18 +195,19 @@ class SceneChainPipeline:
 
             logger.info(
                 "Scene chain [%d/%d] mode=%s ref_image=%s",
-                i + 1, len(prompts), mode.value,
+                i + 1, len(normalized_prompts), mode.value,
                 "yes" if image_url else "no",
             )
 
             request = GenerationRequest(
                 prompt=prompt,
                 mode=mode,
-                duration=segment_duration,
+                duration=current_duration,
                 resolution=resolution,
                 aspect_ratio=aspect_ratio,
                 image_url=image_url,
                 style_hint=style_hint,
+                extra=dict(request_extra or {}),
             )
 
             # --- Generate ---
@@ -210,7 +221,7 @@ class SceneChainPipeline:
                 # Create placeholder segment so pipeline can continue
                 seg = Segment(
                     index=i,
-                    duration=segment_duration,
+                    duration=current_duration,
                     segment_type=SegmentType.AI_GENERATED,
                     prompt=prompt,
                 )
@@ -225,6 +236,31 @@ class SceneChainPipeline:
                 ))
                 # Can't chain from a failed segment — next one falls back to T2V
                 last_frame_path = None
+                if stop_on_first_error:
+                    break
+                continue
+
+            if gen_result.status == "failed":
+                error_message = gen_result.error or "generation failed"
+                errors.append(f"segment_{i}: {error_message}")
+                seg = Segment(
+                    index=i,
+                    duration=current_duration,
+                    segment_type=SegmentType.AI_GENERATED,
+                    prompt=prompt,
+                )
+                recipe_segments.append(seg)
+                segments.append(
+                    ChainedSegmentResult(
+                        index=i,
+                        generation_result=gen_result,
+                        segment=seg,
+                        reference_image_used=image_url,
+                    )
+                )
+                last_frame_path = None
+                if stop_on_first_error:
+                    break
                 continue
 
             total_cost += gen_result.cost
@@ -238,10 +274,29 @@ class SceneChainPipeline:
             except Exception as exc:
                 logger.error("Segment %d download failed: %s", i, exc)
                 errors.append(f"segment_{i}_download: {exc}")
+                if stop_on_first_error:
+                    seg = Segment(
+                        index=i,
+                        duration=current_duration,
+                        segment_type=SegmentType.AI_GENERATED,
+                        file_path=None,
+                        prompt=prompt,
+                        reference_image=image_url,
+                        model=gen_result.raw.get("model", ""),
+                    )
+                    recipe_segments.append(seg)
+                    segments.append(ChainedSegmentResult(
+                        index=i,
+                        generation_result=gen_result,
+                        segment=seg,
+                        reference_image_used=image_url,
+                        last_frame_path=None,
+                    ))
+                    break
 
             seg = Segment(
                 index=i,
-                duration=segment_duration,
+                duration=current_duration,
                 segment_type=SegmentType.AI_GENERATED,
                 file_path=local_path,
                 prompt=prompt,
@@ -251,7 +306,7 @@ class SceneChainPipeline:
 
             # --- Extract last frame for next segment ---
             extracted_frame: str | None = None
-            if local_path and (i < len(prompts) - 1):
+            if local_path and (i < len(normalized_prompts) - 1):
                 try:
                     extracted_frame = await self._extract_last_frame(
                         local_path, segment_index=i,
@@ -276,7 +331,7 @@ class SceneChainPipeline:
             ))
 
         recipe = CompositionRecipe(
-            target_duration=segment_duration * len(prompts),
+            target_duration=sum(segment.duration for segment in recipe_segments),
             segments=recipe_segments,
         )
 
@@ -286,6 +341,42 @@ class SceneChainPipeline:
             total_cost=total_cost,
             errors=errors,
         )
+
+    @staticmethod
+    def _normalize_prompts(
+        prompts: list[str] | list[PromptSegment] | list[dict[str, Any]],
+        *,
+        default_segment_duration: int,
+    ) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for index, prompt in enumerate(prompts, start=1):
+            if isinstance(prompt, PromptSegment):
+                normalized.append(
+                    {
+                        "segment_index": prompt.segment_index,
+                        "prompt": prompt.prompt,
+                        "duration_seconds": prompt.duration_seconds,
+                    }
+                )
+            elif isinstance(prompt, dict):
+                normalized.append(
+                    {
+                        "segment_index": int(prompt.get("segment_index", index)),
+                        "prompt": str(prompt["prompt"]),
+                        "duration_seconds": int(
+                            prompt.get("duration_seconds", default_segment_duration)
+                        ),
+                    }
+                )
+            else:
+                normalized.append(
+                    {
+                        "segment_index": index,
+                        "prompt": str(prompt),
+                        "duration_seconds": default_segment_duration,
+                    }
+                )
+        return normalized
 
     def plan_chain(
         self,
@@ -365,6 +456,12 @@ class SceneChainPipeline:
         if download_fn is not None:
             path = await download_fn(result.job_id)
             return str(path)
+
+        account_id = str((result.raw or {}).get("account_id", ""))
+        if account_id and self._router is not None and hasattr(self._router, "pool"):
+            adapter = self._router.pool.get_adapter(account_id)
+            if adapter is not None:
+                return await adapter.download(result.job_id, local)
 
         if result.video_url:
             import httpx

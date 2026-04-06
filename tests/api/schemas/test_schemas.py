@@ -1,23 +1,18 @@
 import pytest
 
-from apps.api.src.schemas.enums import (
-    AccessLayer,
-    AccountType,
-    VideoGenProvider,
-)
 from apps.api.src.schemas.videogen import VideoGenAccountCreate
 
 
 def test_videogen_account_schema_validates():
     account = VideoGenAccountCreate(
-        provider=VideoGenProvider.KLING,
-        access_layer=AccessLayer.API,
-        account_type=AccountType.API_KEY,
-        account_name="My Kling API",
-        credentials="sk-test-key",
-        models_available=["kling_3.0"],
+        provider="flow",
+        access_layer="playwright",
+        account_type="playwright_paid",
+        account_name="Browser Profile 1",
+        credentials='{"cdp_url":"http://127.0.0.1:9444"}',
+        models_available=["veo_3.1"],
     )
-    assert account.provider == VideoGenProvider.KLING
+    assert account.provider == "flow"
     assert account.quality_tier.value == "standard"
 
 
@@ -30,6 +25,32 @@ def test_videogen_account_rejects_invalid_provider():
             access_layer="api",
             account_type="api_key",
             account_name="Bad",
+            credentials="x",
+        )
+
+
+def test_videogen_account_rejects_non_flow_provider():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        VideoGenAccountCreate(
+            provider="sora",
+            access_layer="playwright",
+            account_type="playwright_paid",
+            account_name="Legacy Provider",
+            credentials="x",
+        )
+
+
+def test_videogen_account_rejects_non_playwright_layer():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        VideoGenAccountCreate(
+            provider="flow",
+            access_layer="api",
+            account_type="api_key",
+            account_name="Wrong Layer",
             credentials="x",
         )
 

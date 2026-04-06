@@ -101,6 +101,7 @@ services:
       - ./apps/api/src:/app/apps/api/src
       - ./core:/app/core
       - ./shared:/app/shared
+      - pipeline_assets:/var/arka_pipeline
     deploy:
       resources:
         limits:
@@ -129,6 +130,11 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    volumes:
+      - ./apps/api/src:/app/apps/api/src
+      - ./core:/app/core
+      - ./shared:/app/shared
+      - pipeline_assets:/var/arka_pipeline
     deploy:
       resources:
         limits:
@@ -153,6 +159,11 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    volumes:
+      - ./apps/api/src:/app/apps/api/src
+      - ./core:/app/core
+      - ./shared:/app/shared
+      - pipeline_assets:/var/arka_pipeline
     deploy:
       resources:
         limits:
@@ -177,6 +188,11 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    volumes:
+      - ./apps/api/src:/app/apps/api/src
+      - ./core:/app/core
+      - ./shared:/app/shared
+      - pipeline_assets:/var/arka_pipeline
     deploy:
       resources:
         limits:
@@ -201,6 +217,11 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    volumes:
+      - ./apps/api/src:/app/apps/api/src
+      - ./core:/app/core
+      - ./shared:/app/shared
+      - pipeline_assets:/var/arka_pipeline
     deploy:
       resources:
         limits:
@@ -244,6 +265,11 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    volumes:
+      - ./apps/api/src:/app/apps/api/src
+      - ./core:/app/core
+      - ./shared:/app/shared
+      - pipeline_assets:/var/arka_pipeline
     deploy:
       resources:
         limits:
@@ -260,3 +286,4 @@ volumes:
   postgres_data:
   redis_data:
   minio_data:
+  pipeline_assets:

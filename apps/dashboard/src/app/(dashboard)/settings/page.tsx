@@ -93,17 +93,13 @@ function LLMTab({ settings }: { settings: Record<string, unknown> }) {
 }
 
 function VideoGenTab() {
-  const providers = ["Kling", "Sora", "Veo", "Pika", "Runway", "Luma", "Seedance", "Wan", "Hailuo"];
+  const providers = ["Flow"];
   const layers = [
-    { name: "API (Direct)", desc: "Premium quality, pay-per-use", badge: "Layer 1" },
-    { name: "OAuth (Subscription)", desc: "Use existing subscriptions", badge: "Layer 2" },
-    { name: "Playwright (Free)", desc: "Browser automation, free tier", badge: "Layer 3" },
+    { name: "Playwright Browser Profile", desc: "Reusable browser profile with isolated CDP port", badge: "Runtime" },
   ];
   const modes = [
-    { name: "Premium", desc: "Best quality models, highest cost" },
-    { name: "Standard", desc: "Balanced quality and cost" },
-    { name: "Budget", desc: "Cost-optimized, good enough quality" },
-    { name: "Free", desc: "Free tier only, Playwright automation" },
+    { name: "Standard", desc: "Primary Flow generation lane" },
+    { name: "Fallback", desc: "Rotate to the next browser profile when the first account is unavailable" },
   ];
 
   return (

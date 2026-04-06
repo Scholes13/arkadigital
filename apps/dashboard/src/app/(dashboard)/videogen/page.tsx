@@ -21,17 +21,13 @@ import { useVideoGenAccounts, createVideoGenAccount, deleteVideoGenAccount } fro
 import { formatCurrency } from "@/lib/utils";
 import type { VideoGenAccount } from "@/types";
 
-const PROVIDERS = ["kling", "sora", "veo", "pika", "runway", "luma", "seedance", "wan", "hailuo"] as const;
-const ACCESS_LAYERS = ["api", "oauth", "playwright"] as const;
-const ACCOUNT_TYPES = ["api_key", "api_ppu", "api_byoa", "oauth_sub", "playwright_free", "playwright_paid"] as const;
+const PROVIDERS = ["flow"] as const;
+const ACCESS_LAYERS = ["playwright"] as const;
+const ACCOUNT_TYPES = ["playwright_free", "playwright_paid"] as const;
 const QUALITY_TIERS = ["premium", "standard", "budget"] as const;
 
 const PROVIDER_COLORS: Record<string, string> = {
-  kling: "bg-teal-500/20 text-teal-400", sora: "bg-violet-500/20 text-violet-400",
-  veo: "bg-blue-500/20 text-blue-400", runway: "bg-orange-500/20 text-orange-400",
-  pika: "bg-rose-500/20 text-rose-400", luma: "bg-purple-500/20 text-purple-400",
-  seedance: "bg-cyan-500/20 text-cyan-400", wan: "bg-red-500/20 text-red-400",
-  hailuo: "bg-amber-500/20 text-amber-400",
+  flow: "bg-sky-500/20 text-sky-400",
 };
 
 const layerBadge: Record<string, "default" | "secondary" | "warning"> = {
@@ -42,7 +38,7 @@ export default function VideoGenPage() {
   const { accounts, isLoading, mutate } = useVideoGenAccounts();
   const [formOpen, setFormOpen] = useState(false);
   const [deleting, setDeleting] = useState<VideoGenAccount | null>(null);
-  const [form, setForm] = useState({ provider: "kling" as string, access_layer: "api", account_type: "api_key", account_name: "", credentials: "", quality_tier: "standard", daily_limit: "", monthly_limit: "" });
+  const [form, setForm] = useState({ provider: "flow" as string, access_layer: "playwright", account_type: "playwright_paid", account_name: "", credentials: "", quality_tier: "standard", daily_limit: "", monthly_limit: "" });
 
   const grouped = accounts.reduce<Record<string, VideoGenAccount[]>>((acc, a) => {
     (acc[a.provider] ??= []).push(a);
@@ -62,7 +58,7 @@ export default function VideoGenPage() {
       });
       toast.success("Account created");
       setFormOpen(false);
-      setForm({ provider: "kling", access_layer: "api", account_type: "api_key", account_name: "", credentials: "", quality_tier: "standard", daily_limit: "", monthly_limit: "" });
+      setForm({ provider: "flow", access_layer: "playwright", account_type: "playwright_paid", account_name: "", credentials: "", quality_tier: "standard", daily_limit: "", monthly_limit: "" });
       mutate();
     } catch { toast.error("Failed to create account"); }
   }

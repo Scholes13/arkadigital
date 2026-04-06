@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from apps.api.src.routers import accounts, analytics, dashboard_router, jobs, niches, settings_router, videogen
+from apps.api.src.routers import accounts, analytics, content_runs, dashboard_router, jobs, niches, settings_router, videogen
 from apps.api.src.websocket.manager import ConnectionManager
 from apps.api.src.websocket.redis_bridge import run_job_event_bridge
 from core.agent.bootstrap import bootstrap_agent_system
@@ -55,6 +55,7 @@ app.add_middleware(
 app.include_router(accounts.router, prefix="/api/v1/accounts", tags=["accounts"])
 app.include_router(niches.router, prefix="/api/v1/niches", tags=["niches"])
 app.include_router(jobs.router, prefix="/api/v1/jobs", tags=["jobs"])
+app.include_router(content_runs.router, prefix="/api/v1/content-runs", tags=["content-runs"])
 app.include_router(videogen.router, prefix="/api/v1/videogen", tags=["videogen"])
 app.include_router(analytics.router, prefix="/api/v1/analytics", tags=["analytics"])
 app.include_router(settings_router.router, prefix="/api/v1/settings", tags=["settings"])

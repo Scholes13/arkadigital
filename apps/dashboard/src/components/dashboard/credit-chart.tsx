@@ -8,15 +8,7 @@ import { Wallet } from "lucide-react";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from "recharts";
 
 const PROVIDER_COLORS: Record<string, string> = {
-  kling: "#00D4AA",
-  sora: "#8B5CF6",
-  veo: "#4285F4",
-  runway: "#F97316",
-  pika: "#FF6B35",
-  luma: "#7C3AED",
-  seedance: "#06B6D4",
-  wan: "#EF4444",
-  hailuo: "#F59E0B",
+  flow: "#38BDF8",
 };
 
 export function CreditChart() {

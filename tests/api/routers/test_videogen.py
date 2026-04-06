@@ -2,6 +2,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from apps.api.src.main import app
+from apps.api.src.models.videogen_account import VideoGenAccount
+
+from .conftest import TestSessionLocal
 
 
 @pytest.mark.asyncio
@@ -12,25 +15,73 @@ async def test_create_videogen_account():
         resp = await client.post(
             "/api/v1/videogen/accounts",
             json={
-                "provider": "kling",
-                "aggregator": "fal",
-                "access_layer": "api",
-                "account_type": "api_key",
-                "account_name": "fal.ai Main",
-                "credentials": "fal-test-key",
-                "models_available": ["kling_3.0", "sora_2", "wan_2.6"],
-                "quality_tier": "premium",
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
+                "account_name": "Browser Profile 1",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444","profile_name":"Browser Profile 1","profile_slug":"browser-profile-1","browser_port":9444}',
+                "models_available": ["veo_3.1"],
+                "quality_tier": "standard",
             },
         )
         assert resp.status_code == 201
         data = resp.json()
-        assert data["provider"] == "kling"
-        assert data["aggregator"] == "fal"
-        assert data["account_name"] == "fal.ai Main"
-        assert data["quality_tier"] == "premium"
-        assert data["models_available"] == ["kling_3.0", "sora_2", "wan_2.6"]
+        assert data["provider"] == "flow"
+        assert data["aggregator"] is None
+        assert data["account_name"] == "Browser Profile 1"
+        assert data["quality_tier"] == "standard"
+        assert data["models_available"] == ["veo_3.1"]
         assert "credentials" not in data
         assert "credentials_encrypted" not in data
+
+
+@pytest.mark.asyncio
+async def test_create_flow_videogen_account():
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/api/v1/videogen/accounts",
+            json={
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
+                "account_name": "Browser Profile 1",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444","profile_name":"Browser Profile 1","profile_slug":"browser-profile-1","browser_port":9444}',
+                "models_available": ["veo_3.1"],
+                "quality_tier": "standard",
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["provider"] == "flow"
+        assert data["access_layer"] == "playwright"
+        assert data["models_available"] == ["veo_3.1"]
+
+
+@pytest.mark.asyncio
+async def test_create_flow_videogen_account_with_runtime_metadata_credentials():
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/api/v1/videogen/accounts",
+            json={
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
+                "account_name": "Browser Profile 2",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9445","profile_name":"Browser Profile 2","profile_slug":"browser-profile-2","browser_port":9445}',
+                "models_available": ["veo_3.1"],
+                "quality_tier": "standard",
+                "priority": 2,
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["provider"] == "flow"
+        assert data["account_name"] == "Browser Profile 2"
+        assert data["priority"] == 2
 
 
 @pytest.mark.asyncio
@@ -43,11 +94,11 @@ async def test_list_videogen_accounts():
             await client.post(
                 "/api/v1/videogen/accounts",
                 json={
-                    "provider": "sora",
-                    "access_layer": "api",
-                    "account_type": "api_key",
+                    "provider": "flow",
+                    "access_layer": "playwright",
+                    "account_type": "playwright_paid",
                     "account_name": name,
-                    "credentials": "key-123",
+                    "credentials": '{"cdp_url":"http://127.0.0.1:9444"}',
                 },
             )
 
@@ -60,6 +111,42 @@ async def test_list_videogen_accounts():
 
 
 @pytest.mark.asyncio
+async def test_list_videogen_accounts_excludes_legacy_non_flow_rows():
+    async with TestSessionLocal() as db:
+        db.add(
+            VideoGenAccount(
+                provider="sora",
+                access_layer="playwright",
+                account_type="playwright_paid",
+                account_name="Legacy Sora",
+                credentials_encrypted="stub",
+            )
+        )
+        await db.commit()
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(
+            "/api/v1/videogen/accounts",
+            json={
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
+                "account_name": "Flow Runtime",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444"}',
+            },
+        )
+
+        resp = await client.get("/api/v1/videogen/accounts")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        assert data[0]["provider"] == "flow"
+        assert data[0]["account_name"] == "Flow Runtime"
+
+
+@pytest.mark.asyncio
 async def test_get_videogen_account():
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -67,18 +154,18 @@ async def test_get_videogen_account():
         create_resp = await client.post(
             "/api/v1/videogen/accounts",
             json={
-                "provider": "wan",
-                "access_layer": "api",
-                "account_type": "api_key",
-                "account_name": "Wan Account",
-                "credentials": "key-456",
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
+                "account_name": "Browser Profile 1",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444"}',
             },
         )
         account_id = create_resp.json()["id"]
 
         resp = await client.get(f"/api/v1/videogen/accounts/{account_id}")
         assert resp.status_code == 200
-        assert resp.json()["account_name"] == "Wan Account"
+        assert resp.json()["account_name"] == "Browser Profile 1"
 
 
 @pytest.mark.asyncio
@@ -98,11 +185,11 @@ async def test_update_videogen_account():
         create_resp = await client.post(
             "/api/v1/videogen/accounts",
             json={
-                "provider": "kling",
-                "access_layer": "api",
-                "account_type": "api_key",
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
                 "account_name": "Original Name",
-                "credentials": "key-789",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444"}',
             },
         )
         account_id = create_resp.json()["id"]
@@ -124,11 +211,11 @@ async def test_delete_videogen_account():
         create_resp = await client.post(
             "/api/v1/videogen/accounts",
             json={
-                "provider": "pika",
-                "access_layer": "api",
-                "account_type": "api_key",
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
                 "account_name": "Delete Me",
-                "credentials": "key-del",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444"}',
             },
         )
         account_id = create_resp.json()["id"]
@@ -148,11 +235,11 @@ async def test_get_videogen_credits():
         create_resp = await client.post(
             "/api/v1/videogen/accounts",
             json={
-                "provider": "luma",
-                "access_layer": "api",
-                "account_type": "api_key",
+                "provider": "flow",
+                "access_layer": "playwright",
+                "account_type": "playwright_paid",
                 "account_name": "Credit Check",
-                "credentials": "key-cred",
+                "credentials": '{"cdp_url":"http://127.0.0.1:9444"}',
                 "daily_limit": 50.0,
                 "monthly_limit": 500.0,
             },
@@ -180,6 +267,24 @@ async def test_create_videogen_account_invalid_provider():
                 "access_layer": "api",
                 "account_type": "api_key",
                 "account_name": "Bad Provider",
+                "credentials": "key-bad",
+            },
+        )
+        assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_create_videogen_account_rejects_non_playwright_flow_account():
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/api/v1/videogen/accounts",
+            json={
+                "provider": "flow",
+                "access_layer": "api",
+                "account_type": "api_key",
+                "account_name": "Bad Flow Runtime",
                 "credentials": "key-bad",
             },
         )

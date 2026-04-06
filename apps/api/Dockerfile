@@ -5,6 +5,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 WORKDIR /app
 COPY apps/api/requirements.txt apps/api/
 RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r apps/api/requirements.txt
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN python -m playwright install --with-deps chromium
 
 COPY . .
 ENV PYTHONPATH=/app

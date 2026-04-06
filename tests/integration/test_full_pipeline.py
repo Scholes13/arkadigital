@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.oauth2.credentials import Credentials
 
 
 # ---------------------------------------------------------------------------
@@ -236,7 +237,7 @@ class TestFullPublishPipeline:
             return {"id": "yt_video_123", "status": {"uploadStatus": "uploaded"}}
 
         publisher = YouTubePublisher(
-            oauth_credentials={"client_id": "id", "client_secret": "secret"},
+            oauth_credentials=Credentials(token="test-token"),
             upload_fn=mock_upload,
         )
 
@@ -940,7 +941,7 @@ class TestEndToEndFlow:
             return {"id": "yt_final_123"}
 
         publisher = YouTubePublisher(
-            oauth_credentials={"client_id": "id", "client_secret": "s"},
+            oauth_credentials=Credentials(token="test-token"),
             upload_fn=mock_upload,
         )
 
